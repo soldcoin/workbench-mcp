@@ -22,7 +22,7 @@
 //   RUNNER_ROOT        Required root directory for API path/cwd confinement
 //                      (falls back to WORKBENCH_HOME when set).
 //   RUNNER_HOST        Bind address (default: 127.0.0.1).
-//   RUNNER_PORT        Listen port (default: 8788).
+//   RUNNER_PORT        Listen port (default: 8788; 0 for an ephemeral port).
 
 import http from "node:http";
 import fs from "node:fs";
@@ -35,6 +35,8 @@ import { fileURLToPath } from "node:url";
 const MAX_JSON_BODY = 2 * 1024 * 1024;
 const MAX_FILE_WRITE_BYTES = 5 * 1024 * 1024;
 const MAX_STREAM_CAPTURE = 512 * 1024;
+const DEFAULT_SHUTDOWN_GRACE_MS = 2000;
+const DEFAULT_SHUTDOWN_HARD_TIMEOUT_MS = 5000;
 
 export const CHILD_ENV_ALLOWLIST = Object.freeze([
   "PATH",
@@ -83,6 +85,70 @@ function extractToken(req) {
   const alt = req.headers["x-runner-token"];
   if (typeof alt === "string") return alt.trim();
   return "";
+}
+
+function isFilesystemRoot(candidatePath) {
+  return candidatePath === path.parse(candidatePath).root;
+}
+
+function resolveCanonicalRootBeforeCreate(normalizedRoot, fsOps, seen = new Set()) {
+  if (seen.has(normalizedRoot)) {
+    throw new Error("RUNNER_ROOT contains a symbolic link loop");
+  }
+  seen.add(normalizedRoot);
+
+  const trailing = [];
+  let cursor = normalizedRoot;
+  while (true) {
+    try {
+      const realAncestor = fsOps.realpathSync(cursor);
+      return path.resolve(realAncestor, ...trailing);
+    } catch (err) {
+      if (err.code !== "ENOENT") {
+        throw err;
+      }
+      try {
+        const lst = fsOps.lstatSync(cursor);
+        if (lst.isSymbolicLink()) {
+          const parentReal = resolveCanonicalRootBeforeCreate(path.dirname(cursor), fsOps, seen);
+          const linkTarget = path.resolve(parentReal, fsOps.readlinkSync(cursor));
+          return resolveCanonicalRootBeforeCreate(path.resolve(linkTarget, ...trailing), fsOps, seen);
+        }
+      } catch (lstatErr) {
+        if (lstatErr.code !== "ENOENT") {
+          throw lstatErr;
+        }
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return path.resolve(cursor, ...trailing);
+      }
+      trailing.unshift(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function signalProcessGroup(child, signal) {
+  if (!child) return;
+  // Always attempt signaling the process group even if the leader has already
+  // exited, so surviving shell descendants in the group receive escalation.
+  if (Number.isInteger(child.pid) && child.pid > 0) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (err) {
+      if (err.code === "ESRCH") return;
+      // Fall through to direct child.kill if process group signaling is unsupported.
+    }
+  }
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill(signal);
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 export function resolveRunnerToken(env = process.env) {
@@ -311,10 +377,13 @@ function runCommand({ cmd, argv, cwd, envs, timeoutSeconds = 60, baseEnv = proce
       return;
     }
 
+    // Spawn in its own process group so timeouts and safe shutdown can signal
+    // both the command and its ordinary shell descendants.
     const child = spawn(command, args, {
       cwd,
       env: spawnEnv,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
     });
     if (activeChildren) activeChildren.add(child);
 
@@ -328,10 +397,10 @@ function runCommand({ cmd, argv, cwd, envs, timeoutSeconds = 60, baseEnv = proce
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      signalProcessGroup(child, "SIGTERM");
       setTimeout(() => {
-        try { child.kill("SIGKILL"); } catch { /* ignore */ }
-      }, 2000).unref();
+        signalProcessGroup(child, "SIGKILL");
+      }, DEFAULT_SHUTDOWN_GRACE_MS).unref();
     }, clampedTimeout * 1000);
 
     child.stdout.on("data", (chunk) => {
@@ -382,7 +451,7 @@ function runCommand({ cmd, argv, cwd, envs, timeoutSeconds = 60, baseEnv = proce
   });
 }
 
-export function createRunnerServer({ token, rootDir, baseEnv } = {}) {
+export function createRunnerServer({ token, rootDir, baseEnv, fsOps } = {}) {
   if (!token || typeof token !== "string" || token.trim().length === 0) {
     throw new Error("RUNNER_TOKEN or RUNNER_TOKEN_FILE is required to start the local runner");
   }
@@ -391,19 +460,38 @@ export function createRunnerServer({ token, rootDir, baseEnv } = {}) {
       "RUNNER_ROOT (or WORKBENCH_HOME) is required and must be a dedicated absolute directory path",
     );
   }
+  const syncFs = {
+    mkdirSync: fsOps?.mkdirSync || fs.mkdirSync,
+    realpathSync: fsOps?.realpathSync || fs.realpathSync,
+    lstatSync: fsOps?.lstatSync || fs.lstatSync,
+    readlinkSync: fsOps?.readlinkSync || fs.readlinkSync,
+  };
   const normalizedRoot = path.resolve(rootDir);
-  if (normalizedRoot === path.parse(normalizedRoot).root) {
+  if (isFilesystemRoot(normalizedRoot)) {
     throw new Error("RUNNER_ROOT must be a dedicated directory, not the filesystem root");
   }
-  fs.mkdirSync(path.join(normalizedRoot, "workspaces"), { recursive: true });
-  const realRoot = fs.realpathSync(normalizedRoot);
+  const canonicalRootBeforeCreate = resolveCanonicalRootBeforeCreate(normalizedRoot, syncFs);
+  if (isFilesystemRoot(canonicalRootBeforeCreate)) {
+    throw new Error("RUNNER_ROOT must be a dedicated directory, not a filesystem-root alias");
+  }
+  syncFs.mkdirSync(path.join(canonicalRootBeforeCreate, "workspaces"), { recursive: true });
+  const realRoot = syncFs.realpathSync(normalizedRoot);
+  if (isFilesystemRoot(realRoot)) {
+    throw new Error("RUNNER_ROOT must be a dedicated directory, not a filesystem-root alias");
+  }
   const rootInfo = { normalizedRoot, realRoot };
   const activeChildren = new Set();
+  let shuttingDown = false;
+  let shutdownPromise = null;
 
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || "/", "http://localhost");
       if (req.method === "GET" && url.pathname === "/healthz") {
+        if (shuttingDown) {
+          sendJson(res, 503, { ok: false, error: "shutting down" });
+          return;
+        }
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -413,8 +501,17 @@ export function createRunnerServer({ token, rootDir, baseEnv } = {}) {
         return;
       }
 
+      if (shuttingDown) {
+        sendJson(res, 503, { error: "runner is shutting down" });
+        return;
+      }
+
       if (req.method === "POST" && url.pathname === "/v1/exec") {
         const raw = await readBody(req, MAX_JSON_BODY);
+        if (shuttingDown) {
+          sendJson(res, 503, { error: "runner is shutting down" });
+          return;
+        }
         let body;
         try {
           body = JSON.parse(raw.toString("utf8"));
@@ -427,6 +524,10 @@ export function createRunnerServer({ token, rootDir, baseEnv } = {}) {
           return;
         }
         const cwd = await resolveConfinedPath(body.cwd, rootInfo);
+        if (shuttingDown) {
+          sendJson(res, 503, { error: "runner is shutting down" });
+          return;
+        }
         const result = await runCommand({
           cmd: body.cmd,
           argv: body.argv,
@@ -500,6 +601,10 @@ export function createRunnerServer({ token, rootDir, baseEnv } = {}) {
         const filePath = await resolveConfinedPath(url.searchParams.get("path"), rootInfo);
         const parents = url.searchParams.get("parents") === "true";
         const body = await readBody(req, MAX_FILE_WRITE_BYTES);
+        if (shuttingDown) {
+          sendJson(res, 503, { error: "runner is shutting down" });
+          return;
+        }
         if (parents) {
           await fsp.mkdir(path.dirname(filePath), { recursive: true });
         }
@@ -516,10 +621,93 @@ export function createRunnerServer({ token, rootDir, baseEnv } = {}) {
     }
   });
 
-  server.terminateActiveChildren = () => {
+  server.terminateActiveChildren = (signal = "SIGTERM") => {
     for (const child of activeChildren) {
-      try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      signalProcessGroup(child, signal);
     }
+  };
+
+  server.shutdown = ({
+    graceMs = DEFAULT_SHUTDOWN_GRACE_MS,
+    hardTimeoutMs = DEFAULT_SHUTDOWN_HARD_TIMEOUT_MS,
+  } = {}) => {
+    if (shutdownPromise) return shutdownPromise;
+    shuttingDown = true;
+
+    shutdownPromise = (async () => {
+      const closeServerPromise = server.listening
+        ? new Promise((resolve) => server.close(() => resolve()))
+        : Promise.resolve();
+      server.closeIdleConnections?.();
+
+      let escalated = false;
+      const children = Array.from(activeChildren);
+      if (children.length > 0) {
+        for (const child of children) {
+          signalProcessGroup(child, "SIGTERM");
+        }
+
+        // Wait for "close" (not "exit") so shell descendants that keep stdout/stderr
+        // pipes open are still tracked and escalated to SIGKILL if they ignore SIGTERM.
+        const waitAllClosed = Promise.all(
+          children.map(
+            (child) =>
+              new Promise((resolve) => {
+                if (!activeChildren.has(child)) {
+                  resolve();
+                  return;
+                }
+                const done = () => resolve();
+                child.once("close", done);
+                child.once("error", done);
+              }),
+          ),
+        );
+
+        let graceTimer;
+        let hardTimer;
+        try {
+          await Promise.race([
+            waitAllClosed,
+            new Promise((resolve) => {
+              graceTimer = setTimeout(resolve, graceMs);
+              graceTimer.unref?.();
+            }),
+          ]);
+
+          if (activeChildren.size > 0) {
+            escalated = true;
+            for (const child of activeChildren) {
+              signalProcessGroup(child, "SIGKILL");
+            }
+            const remainingMs = Math.max(200, hardTimeoutMs - graceMs);
+            await Promise.race([
+              waitAllClosed,
+              new Promise((resolve) => {
+                hardTimer = setTimeout(resolve, remainingMs);
+                hardTimer.unref?.();
+              }),
+            ]);
+          }
+        } finally {
+          clearTimeout(graceTimer);
+          clearTimeout(hardTimer);
+        }
+      }
+
+      server.closeAllConnections?.();
+      await Promise.race([
+        closeServerPromise,
+        new Promise((resolve) => {
+          const t = setTimeout(resolve, 500);
+          t.unref?.();
+        }),
+      ]);
+
+      return { exitedCleanly: activeChildren.size === 0, escalated };
+    })();
+
+    return shutdownPromise;
   };
 
   return server;
@@ -529,7 +717,8 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   const token = resolveRunnerToken(process.env);
   const host = process.env.RUNNER_HOST || "127.0.0.1";
-  const port = Number(process.env.RUNNER_PORT || 8788);
+  const rawPort = process.env.RUNNER_PORT;
+  const port = rawPort !== undefined && rawPort !== "" ? Number(rawPort) : 8788;
   const rootDir = (process.env.RUNNER_ROOT || process.env.WORKBENCH_HOME || "").trim();
 
   // Remove management credentials from process.env before accepting requests.
@@ -539,6 +728,7 @@ if (isMain) {
 
   const server = createRunnerServer({ token, rootDir });
   server.listen(port, host, () => {
+    const boundPort = server.address()?.port ?? port;
     const isLoopback = host === "127.0.0.1" || host === "::1" || host === "localhost";
     if (!isLoopback) {
       console.warn(
@@ -546,19 +736,20 @@ if (isMain) {
       );
     }
     console.log(
-      `workbench-mcp local runner listening on http://${host}:${port} root=${path.resolve(rootDir)} (privileged single-operator service; not an OS sandbox)`,
+      `workbench-mcp local runner listening on http://${host}:${boundPort} root=${path.resolve(rootDir)} (privileged single-operator service; not an OS sandbox)`,
     );
   });
 
-  let shuttingDown = false;
-  const shutdown = (signal) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  const handleSignal = (signal) => {
     console.log(`Received ${signal}; shutting down local runner...`);
-    server.terminateActiveChildren();
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(1), 5000).unref();
+    server.shutdown({
+      graceMs: DEFAULT_SHUTDOWN_GRACE_MS,
+      hardTimeoutMs: DEFAULT_SHUTDOWN_HARD_TIMEOUT_MS,
+    }).then(
+      ({ exitedCleanly }) => process.exit(exitedCleanly ? 0 : 1),
+      () => process.exit(1),
+    );
   };
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => handleSignal("SIGINT"));
+  process.on("SIGTERM", () => handleSignal("SIGTERM"));
 }

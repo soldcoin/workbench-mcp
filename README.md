@@ -27,7 +27,7 @@ npm test
 
 Skip this step if you are using InstaBox.
 
-Create a dedicated workspace directory and a root-readable/owner-only token file inside your dedicated non-root environment:
+Create a dedicated workspace directory and an owner-only token file inside your dedicated non-root environment:
 
 ```sh
 mkdir -p "$HOME/workbench"
@@ -38,7 +38,7 @@ export RUNNER_ROOT="$HOME/workbench"
 npm run runner
 ```
 
-`RUNNER_ROOT` (or `WORKBENCH_HOME`) is required — the runner refuses to start without an explicit, dedicated absolute directory. You may also pass `RUNNER_TOKEN` directly instead of `RUNNER_TOKEN_FILE`; either way, the runner removes both variables from `process.env` at startup and spawns commands with a minimized environment allowlist.
+`RUNNER_ROOT` (or `WORKBENCH_HOME`) is required — the runner refuses to start without an explicit, dedicated absolute directory (and rejects `/` or any symbolic-link alias resolving to `/`). You may also pass `RUNNER_TOKEN` directly instead of `RUNNER_TOKEN_FILE`; either way, the runner removes both variables from `process.env` at startup and spawns commands with a minimized environment allowlist.
 
 The runner listens on `http://127.0.0.1:8788` by default (`RUNNER_HOST` / `RUNNER_PORT` to override). Expose it to the deployed Worker over HTTPS (for example with Cloudflare Tunnel):
 
@@ -107,7 +107,7 @@ The local/self-hosted runner (`runner/server.mjs`) is a **privileged, trusted si
 ### What the runner enforces
 
 - **Authenticated loopback API**: requires a matching bearer token (`RUNNER_TOKEN_FILE` or `RUNNER_TOKEN`, verified in constant time) on all `/v1/*` endpoints and binds to `127.0.0.1` by default.
-- **API path and initial `cwd` confinement**: requires a dedicated `RUNNER_ROOT` (or `WORKBENCH_HOME`) and rejects lexical escapes (`..`) and symbolic links whose resolved targets point outside `RUNNER_ROOT` on `/v1/files`, `/v1/files/content`, and `/v1/exec` `cwd`.
+- **API path and initial `cwd` confinement**: requires a dedicated `RUNNER_ROOT` (or `WORKBENCH_HOME`) — rejecting `/` and canonical filesystem-root aliases before creating directories — and rejects lexical escapes (`..`) and symbolic links whose resolved targets point outside `RUNNER_ROOT` on `/v1/files`, `/v1/files/content`, and `/v1/exec` `cwd`.
 - **Minimized child environment**: spawns commands with an explicit allowlist of standard non-secret runtime variables (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`/`TEMP`/`TMP`, locale, `TZ`, `TERM`, XDG paths, and CA bundle paths) plus per-call `envs` injected by the Worker. Host environment variables outside this allowlist — including `RUNNER_TOKEN`, `RUNNER_TOKEN_FILE`, and unrelated host secrets — are not inherited.
 
 ### What is NOT isolated (residual same-user boundary)
@@ -120,7 +120,7 @@ The local/self-hosted runner (`runner/server.mjs`) is a **privileged, trusted si
 - **Rotating `RUNNER_TOKEN`**: generate a new random token (`openssl rand -hex 32`), update `$HOME/.workbench-runner-token` (or `RUNNER_TOKEN`), restart the runner, and update the Worker `RUNNER_TOKEN` secret via `npx cf workers secrets update`.
 - **Revoking OAuth sessions**: rotate `OAUTH_SIGNING_KEY` in Worker secrets to immediately invalidate all issued OAuth access tokens.
 - **Rotating GitHub / Cloudflare credentials**: replace `GITHUB_APP_PRIVATE_KEY` or `CF_API_TOKEN` in Worker secrets; installation tokens minted by the Worker are short-lived and never persisted on the runner host.
-- **Safe shutdown**: stop the runner with `SIGINT` (`Ctrl+C`) or `SIGTERM` (e.g., `kill -TERM <pid>` or `systemctl stop`). The runner stops accepting new HTTP requests, sends `SIGTERM` to any active child processes, and exits cleanly. Stop the tunnel or reverse proxy as well when taking the runner offline.
+- **Safe shutdown**: stop the runner with `SIGINT` (`Ctrl+C`) or `SIGTERM` (e.g., `kill -TERM <pid>` or `systemctl stop`). During shutdown, the runner rejects new requests with `503`, sends `SIGTERM` to each active command's process group (covering ordinary shell descendants), escalates to `SIGKILL` after a 2-second grace period if any launched command has not exited, awaits termination up to a 5-second hard deadline, and closes the HTTP server. Stop the tunnel or reverse proxy as well when taking the runner offline.
 
 ## Environment configuration
 

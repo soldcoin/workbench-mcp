@@ -3,12 +3,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { resolveExecutionBackend, createExecutorClient } from "../src/executor.js";
 import { InstaBoxClient } from "../src/instabox.js";
 import { LocalRunnerClient } from "../src/local-runner.js";
 import { resolveHomeDir, resolveWorkspacesDir, getWorkspaces, makeWorkspaceContext, eventLogPath } from "../src/workspaces.js";
 import { callTool } from "../src/tools.js";
 import { createRunnerServer, buildChildEnv, resolveRunnerToken } from "../runner/server.mjs";
+
+const RUNNER_SCRIPT = fileURLToPath(new URL("../runner/server.mjs", import.meta.url));
 
 async function startTempRunner(token = "test-runner-token-123", opts = {}) {
   const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-local-runner-"));
@@ -17,14 +21,65 @@ async function startTempRunner(token = "test-runner-token-123", opts = {}) {
   const addr = server.address();
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   return {
+    server,
     rootDir,
     baseUrl,
     token,
     close: async () => {
-      await new Promise((resolve) => server.close(resolve));
+      await server.shutdown({ graceMs: 100, hardTimeoutMs: 1000 });
       await fs.rm(rootDir, { recursive: true, force: true });
     },
   };
+}
+
+async function waitForFile(filePath, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      await fs.access(filePath);
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+  }
+  throw new Error(`timed out waiting for file: ${filePath}`);
+}
+
+async function spawnCliRunner(rootDir, token) {
+  const child = spawn(process.execPath, [RUNNER_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      RUNNER_TOKEN: token,
+      RUNNER_ROOT: rootDir,
+      RUNNER_HOST: "127.0.0.1",
+      RUNNER_PORT: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  const baseUrl = await new Promise((resolve, reject) => {
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => reject(new Error(`runner did not start: ${stderr}`)), 5000);
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+      const m = /listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(stdout);
+      if (m) {
+        clearTimeout(timer);
+        resolve(m[1]);
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`runner exited early (${code}): ${stderr}`));
+    });
+  });
+
+  return { child, baseUrl };
 }
 
 test("resolveExecutionBackend preserves InstaBox default and auto-detects local mode", () => {
@@ -89,11 +144,40 @@ test("WORKBENCH_HOME overrides default cloneDir, external worktree root, and eve
   assert.equal(eventLogPath(ws, env), "/tmp/custom-home/.workbench-events-project-a.jsonl");
 });
 
-test("createRunnerServer fails closed on missing token, missing rootDir, relative rootDir, or filesystem root", () => {
+test("createRunnerServer fails closed on missing token, missing/relative rootDir, filesystem root, and canonical root aliases", async () => {
   assert.throws(() => createRunnerServer({ rootDir: "/tmp/wb" }), /RUNNER_TOKEN/);
   assert.throws(() => createRunnerServer({ token: "synthetic-tok" }), /RUNNER_ROOT/);
   assert.throws(() => createRunnerServer({ token: "synthetic-tok", rootDir: "relative/dir" }), /RUNNER_ROOT/);
   assert.throws(() => createRunnerServer({ token: "synthetic-tok", rootDir: "/" }), /filesystem root/);
+
+  // Mocked filesystem returning "/" as canonical root must fail before mkdirSync is ever called
+  let mkdirCalls = 0;
+  assert.throws(
+    () =>
+      createRunnerServer({
+        token: "synthetic-tok",
+        rootDir: "/tmp/non-root-alias",
+        fsOps: {
+          realpathSync: () => "/",
+          mkdirSync: () => { mkdirCalls += 1; },
+        },
+      }),
+    /filesystem-root alias/,
+  );
+  assert.equal(mkdirCalls, 0);
+
+  // Real isolated symlink pointing to "/" must also fail before creating workspaces
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-root-alias-"));
+  try {
+    const rootAlias = path.join(tempDir, "alias-to-root");
+    await fs.symlink("/", rootAlias);
+    assert.throws(
+      () => createRunnerServer({ token: "synthetic-tok", rootDir: rootAlias }),
+      /filesystem-root alias/,
+    );
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
 });
 
 test("resolveRunnerToken supports RUNNER_TOKEN_FILE and fails closed when missing or empty", async () => {
@@ -282,6 +366,108 @@ test("local runner rejects out-of-root symbolic links on read, write, and exec c
     await fs.rm(outsideDir, { recursive: true, force: true });
   }
 });
+
+test("safe shutdown rejects new work with 503 and escalates SIGTERM-ignoring children to SIGKILL", async () => {
+  const runner = await startTempRunner("shutdown-runner-token");
+  try {
+    const readyFile = path.join(runner.rootDir, "ready.txt");
+    const markerFile = path.join(runner.rootDir, "marker.txt");
+    const client = new LocalRunnerClient({
+      RUNNER_URL: runner.baseUrl,
+      RUNNER_TOKEN: runner.token,
+      WORKSPACE_DIR: runner.rootDir,
+    });
+
+    // Launch a Node argv command that ignores SIGTERM and attempts to write marker after 2.5s
+    const execPromise = client.exec({
+      argv: [
+        process.execPath,
+        "-e",
+        `const fs = require("node:fs"); process.on("SIGTERM", () => {}); fs.writeFileSync(${JSON.stringify(readyFile)}, "ok"); setTimeout(() => fs.writeFileSync(${JSON.stringify(markerFile)}, "survived"), 2500);`,
+      ],
+      cwd: runner.rootDir,
+      timeoutSeconds: 30,
+    }).catch(() => null);
+
+    await waitForFile(readyFile);
+    const shutdownPromise = runner.server.shutdown({ graceMs: 150, hardTimeoutMs: 2000 });
+
+    // Work arriving during shutdown must be rejected (503 or connection closed)
+    let rejectedDuringShutdown = false;
+    try {
+      const res = await fetch(`${runner.baseUrl}/v1/exec`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runner.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ cmd: "echo nope", cwd: runner.rootDir }),
+      });
+      rejectedDuringShutdown = res.status === 503;
+    } catch {
+      rejectedDuringShutdown = true;
+    }
+    assert.equal(rejectedDuringShutdown, true);
+
+    const outcome = await shutdownPromise;
+    assert.equal(outcome.exitedCleanly, true);
+    assert.equal(outcome.escalated, true);
+    await execPromise;
+
+    // Wait briefly and verify the terminated command did not survive to write the marker
+    await new Promise((r) => setTimeout(r, 400));
+    await assert.rejects(() => fs.access(markerFile));
+  } finally {
+    await runner.close();
+  }
+});
+
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  test(`real CLI runner ${signal} shutdown escalates stubborn commands and stops shell descendants`, async () => {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), `wb-cli-${signal.toLowerCase()}-`));
+    const token = `synthetic-cli-token-${signal.toLowerCase()}`;
+    const { child, baseUrl } = await spawnCliRunner(rootDir, token);
+    try {
+      const readyFile = path.join(rootDir, "ready.txt");
+      const markerFile = path.join(rootDir, "marker.txt");
+      const client = new LocalRunnerClient({ RUNNER_URL: baseUrl, RUNNER_TOKEN: token, WORKSPACE_DIR: rootDir });
+
+      // Test argv SIGTERM-ignoring process for SIGTERM, and bash shell with descendant for SIGINT
+      const execReq = signal === "SIGTERM"
+        ? {
+            argv: [
+              process.execPath,
+              "-e",
+              `const fs = require("node:fs"); process.on("SIGTERM", () => {}); fs.writeFileSync(${JSON.stringify(readyFile)}, "ok"); setTimeout(() => fs.writeFileSync(${JSON.stringify(markerFile)}, "survived"), 3200);`,
+            ],
+            cwd: rootDir,
+            timeoutSeconds: 30,
+          }
+        : {
+            cmd: `${JSON.stringify(process.execPath)} -e 'const fs=require("node:fs");process.on("SIGTERM",()=>{});process.on("SIGINT",()=>{});fs.writeFileSync(${JSON.stringify(readyFile)},"ok");setTimeout(()=>fs.writeFileSync(${JSON.stringify(markerFile)},"survived"),3200);' & wait`,
+            cwd: rootDir,
+            timeoutSeconds: 30,
+          };
+
+      const inFlight = client.exec(execReq).catch(() => null);
+      await waitForFile(readyFile);
+
+      const exitPromise = new Promise((resolve) => child.once("exit", (code, sig) => resolve({ code, sig })));
+      child.kill(signal);
+
+      const { code } = await exitPromise;
+      assert.equal(code, 0);
+      await inFlight;
+
+      // Wait past the 3.2s timer (runner escalated at 2.0s) and verify marker was never written
+      await new Promise((r) => setTimeout(r, 1500));
+      await assert.rejects(() => fs.access(markerFile));
+    } finally {
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      await fs.rm(rootDir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("callTool runs end-to-end against local execution backend via Worker env", async () => {
   const runner = await startTempRunner("e2e-runner-token");
