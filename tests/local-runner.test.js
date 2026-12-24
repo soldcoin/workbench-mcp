@@ -10,7 +10,7 @@ import { InstaBoxClient } from "../src/instabox.js";
 import { LocalRunnerClient } from "../src/local-runner.js";
 import { resolveHomeDir, resolveWorkspacesDir, getWorkspaces, makeWorkspaceContext, eventLogPath } from "../src/workspaces.js";
 import { callTool } from "../src/tools.js";
-import { createRunnerServer, buildChildEnv, resolveRunnerToken } from "../runner/server.mjs";
+import { createRunnerServer, buildChildEnv, resolveRunnerToken, ProcessGroupRegistry } from "../runner/server.mjs";
 
 const RUNNER_SCRIPT = fileURLToPath(new URL("../runner/server.mjs", import.meta.url));
 
@@ -222,6 +222,50 @@ test("buildChildEnv minimizes inherited host environment and excludes runner man
 
   assert.throws(() => buildChildEnv(baseEnv, ["not-an-object"]), /must be a JSON object/);
   assert.throws(() => buildChildEnv(baseEnv, { BAD: 123 }), /must be a string/);
+});
+
+test("ProcessGroupRegistry actively retires vanished groups so reused PGIDs and later generations are never signaled", async () => {
+  const syntheticPgid = 987654;
+  let state = "live"; // "live" -> "absent" -> "reused"
+  const deliveredSignals = [];
+
+  const registry = new ProcessGroupRegistry({
+    reapIntervalMs: 15,
+    pollIntervalMs: 15,
+    signalFn: (pid, sig) => {
+      if (sig === 0) {
+        if (pid === -syntheticPgid && state !== "absent") return;
+        const err = new Error("ESRCH");
+        err.code = "ESRCH";
+        throw err;
+      }
+      deliveredSignals.push({ pid, sig, state });
+    },
+  });
+
+  // Generation 1 leader exits while a descendant keeps the group alive
+  const gen1 = registry.register({ pid: syntheticPgid, exitCode: 0, signalCode: null, kill: () => {} });
+  registry.onLeaderClose(gen1);
+  assert.equal(registry.activeCount, 1);
+  assert.equal(gen1.retired, false);
+
+  // Group disappears; wait for background reaper to retire it before PGID reuse
+  state = "absent";
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(gen1.retired, true);
+  assert.equal(registry.activeCount, 0);
+
+  // Unrelated process reuses the same numeric PGID
+  state = "reused";
+
+  // Late timeout escalation bound to generation 1 must be a no-op
+  assert.equal(registry.signalEntry(gen1, "SIGKILL"), false);
+
+  // Shutdown must NOT signal the unrelated reused PGID
+  const outcome = await registry.shutdown({ graceMs: 100, hardTimeoutMs: 500 });
+  assert.equal(outcome.exitedCleanly, true);
+  assert.equal(outcome.escalated, false);
+  assert.deepEqual(deliveredSignals, []);
 });
 
 test("local runner server handles healthz, auth, exec, readFile, writeFile, and root confinement", async () => {
@@ -516,6 +560,50 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
       }
     });
   }
+}
+
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  test(`real CLI runner ${signal} shutdown escalates surviving descendant when leader already exited and HTTP completed`, async () => {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), `wb-cli-postleader-${signal.toLowerCase()}-`));
+    const token = `synthetic-postleader-${signal.toLowerCase()}`;
+    const { child, baseUrl } = await spawnCliRunner(rootDir, token);
+    try {
+      const readyFile = path.join(rootDir, "ready.txt");
+      const markerFile = path.join(rootDir, "marker.txt");
+      const client = new LocalRunnerClient({ RUNNER_URL: baseUrl, RUNNER_TOKEN: token, WORKSPACE_DIR: rootDir });
+
+      // Parent spawns a non-detached same-group descendant with ignored stdio, unrefs it, and exits 0.
+      const descendantCode = `const fs = require("node:fs"); process.on("SIGTERM", () => {}); process.on("SIGINT", () => {}); fs.writeFileSync(${JSON.stringify(readyFile)}, "ok"); setTimeout(() => fs.writeFileSync(${JSON.stringify(markerFile)}, "survived"), 3200);`;
+      const execResult = await client.exec({
+        argv: [
+          process.execPath,
+          "-e",
+          `const { spawn } = require("node:child_process"); const c = spawn(process.execPath, ["-e", ${JSON.stringify(descendantCode)}], { stdio: "ignore" }); c.unref();`,
+        ],
+        cwd: rootDir,
+        timeoutSeconds: 30,
+      });
+      assert.equal(execResult.exitCode, 0);
+      await waitForFile(readyFile);
+
+      // Now there are zero active HTTP requests and zero active leader handles.
+      // Shutdown must keep the event loop alive through grace + SIGKILL escalation.
+      const startedAt = Date.now();
+      const exitPromise = new Promise((resolve) => child.once("exit", (code, sig) => resolve({ code, sig })));
+      child.kill(signal);
+
+      const { code } = await exitPromise;
+      const elapsedMs = Date.now() - startedAt;
+      assert.equal(code, 0);
+      assert.ok(elapsedMs >= 1800, `expected runner to wait through grace escalation, exited in ${elapsedMs}ms`);
+
+      await new Promise((r) => setTimeout(r, 1500));
+      await assert.rejects(() => fs.access(markerFile));
+    } finally {
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      await fs.rm(rootDir, { recursive: true, force: true });
+    }
+  });
 }
 
 test("callTool runs end-to-end against local execution backend via Worker env", async () => {
