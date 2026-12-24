@@ -96,8 +96,7 @@ test("local runner server handles healthz, auth, exec, readFile, writeFile, and 
     const hz = await fetch(`${runner.baseUrl}/healthz`);
     assert.equal(hz.status, 200);
     const hzBody = await hz.json();
-    assert.equal(hzBody.ok, true);
-    assert.equal(hzBody.backend, "local");
+    assert.deepEqual(hzBody, { ok: true });
 
     // Unauthorized rejection
     const badClient = new LocalRunnerClient({ RUNNER_URL: runner.baseUrl, RUNNER_TOKEN: "wrong-token" });

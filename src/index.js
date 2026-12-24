@@ -150,7 +150,7 @@ export async function handleRequest(request, env = {}, deps = {}) {
   const url = effectiveRequestUrl(request);
   const origin = url.origin;
   try {
-    const workspaces = getWorkspaces(env);
+    getWorkspaces(env);
     resolveMainHost(env, url);
     switch (url.pathname) {
       case "/icon.png":
@@ -169,24 +169,19 @@ export async function handleRequest(request, env = {}, deps = {}) {
           { headers: { "Content-Type": "text/html; charset=utf-8" } },
         );
       case "/healthz":
-        return json({
-          ok: true,
-          service: SERVER_INFO.name,
-          version: SERVER_INFO.version,
-          workspaces: Object.keys(workspaces),
-        });
+        return json({ ok: true });
       case "/.well-known/oauth-authorization-server":
         return json(authorizationServerMetadata(origin));
       case "/oauth/register":
         if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
-        return handleRegister(request, env);
+        return await handleRegister(request, env);
       case "/oauth/authorize":
-        return handleAuthorize(request, env, origin);
+        return await handleAuthorize(request, env, origin);
       case "/oauth/approve":
-        return request.method === "POST" ? handleApproveSubmit(request, env) : handleApprovePage(request, env);
+        return await (request.method === "POST" ? handleApproveSubmit(request, env) : handleApprovePage(request, env));
       case "/oauth/token":
         if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
-        return handleToken(request, env);
+        return await handleToken(request, env);
       default:
         break;
     }
@@ -198,7 +193,7 @@ export async function handleRequest(request, env = {}, deps = {}) {
     );
     if (metaMatch) {
       const ws = getWorkspace(metaMatch[1], env);
-      if (!ws) return json({ error: "unknown_workspace" }, 404);
+      if (!ws) return json({ error: "not_found" }, 404);
       const route = resolveWorkspaceRoute(new URL(`/mcp/${ws.id}`, origin), env);
       return json(protectedResourceMetadata(origin, route));
     }
@@ -208,7 +203,7 @@ export async function handleRequest(request, env = {}, deps = {}) {
       url.pathname === "/.well-known/oauth-protected-resource"
     ) {
       const route = resolveWorkspaceRoute(new URL("/mcp", origin), env);
-      if (!route) return json({ error: "unknown_workspace" }, 404);
+      if (!route) return json({ error: "not_found" }, 404);
       return json(protectedResourceMetadata(origin, route));
     }
 
@@ -217,14 +212,14 @@ export async function handleRequest(request, env = {}, deps = {}) {
     if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
       const route = resolveWorkspaceRoute(url, env);
       if (!route) {
-        return json({ error: "unknown_workspace", workspaces: Object.keys(workspaces) }, 404);
+        return json({ error: "not_found" }, 404);
       }
-      return handleMcp(request, env, deps, route);
+      return await handleMcp(request, env, deps, route);
     }
 
     return new Response("Not Found", { status: 404 });
-  } catch (err) {
-    return json({ error: "server_error", error_description: err.message || String(err) }, 500);
+  } catch {
+    return json({ error: "server_error" }, 500);
   }
 }
 

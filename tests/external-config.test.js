@@ -86,7 +86,7 @@ test("WORKSPACES_JSON parses external workspaces, derives cloneDir, and wires en
   const health = await (
     await handleRequest(new Request("https://bridge.acme.example/healthz"), CUSTOM_ENV)
   ).json();
-  assert.deepEqual(health.workspaces, ["service-alpha", "service-beta"]);
+  assert.deepEqual(health, { ok: true });
 
   const oldWsRes = await handleRequest(
     new Request("https://bridge.acme.example/mcp/project-a", { method: "POST" }),
@@ -258,7 +258,7 @@ test("invalid WORKSPACES_JSON and MAIN_HOST fail closed without silent fallback"
     );
     assert.equal(res.status, 500, `HTTP 500 expected for ${label}`);
     const body = await res.json();
-    assert.match(body.error_description, /invalid WORKSPACES_JSON/, label);
+    assert.deepEqual(body, { error: "server_error" }, label);
   }
 
   await assert.rejects(
@@ -276,7 +276,7 @@ test("invalid WORKSPACES_JSON and MAIN_HOST fail closed without silent fallback"
     { OAUTH_SIGNING_KEY: "k", MAIN_HOST: "https://workbench.example.com/path" },
   );
   assert.equal(badHostRes.status, 500);
-  assert.match((await badHostRes.json()).error_description, /invalid MAIN_HOST/);
+  assert.deepEqual(await badHostRes.json(), { error: "server_error" });
 });
 
 test("relayTerms injection overrides relay headings, cross-issue items, holder extraction, and finish_task", async () => {
