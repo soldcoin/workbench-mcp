@@ -1,6 +1,6 @@
 # workbench-mcp
 
-`workbench-mcp` is a multi-workspace [MCP](https://modelcontextprotocol.io) server running on a single Cloudflare Worker. Each connector URL pins one repository workspace, protects it with single-operator OAuth 2.1, and runs composite Git, GitHub, and shell tools on either an [InstaBox](https://instabox.sh) machine or your own local machine / self-hosted server using short-lived GitHub App installation tokens.
+`workbench-mcp` is a multi-workspace [MCP](https://modelcontextprotocol.io) server running on a single Cloudflare Worker. Each connector URL pins one repository workspace, protects it with single-operator OAuth 2.1, and runs composite Git, GitHub, and shell tools on either an [InstaBox](https://instabox.sh) machine or a dedicated self-hosted execution environment using short-lived GitHub App installation tokens.
 
 All workspace definitions, governance terms, execution backend settings, and hostnames are configured through Worker environment secrets, so personal repositories and domains stay outside the codebase.
 
@@ -9,10 +9,12 @@ All workspace definitions, governance terms, execution backend settings, and hos
 ### Prerequisites
 
 1. A Cloudflare account.
-2. An execution environment with `git`, `python3`, and `node` available (`gh` and `cf` are installed automatically by `init_workspace` when needed) — choose **either**:
+2. An execution environment — choose **either**:
    - **Option A (InstaBox)**: an InstaBox machine.
-   - **Option B (Local / self-hosted)**: your own local machine or VPS running the included runner (`npm run runner`), reachable by the Worker over HTTPS (for example via Cloudflare Tunnel or a reverse proxy).
-3. A GitHub App with **Read and write** repository permissions for **Contents**, **Issues**, and **Pull requests**, installed on each target repository.
+   - **Option B (Local / self-hosted runner)**: a **dedicated non-root execution environment** (such as a dedicated VM, container, or isolated non-root OS account) with narrowly scoped credentials and **no unrelated host data**, reachable by the Worker over HTTPS (for example via Cloudflare Tunnel or a TLS reverse proxy). Do not run the runner on a personal workstation containing unrelated personal files or broad host credentials.
+   - **Required tools on the execution host**: `node` (Node.js 20+), `bash`, `git`, and `python3` (`gh` and `cf` are installed automatically by `init_workspace` when needed).
+   - **Supported platforms (Option B)**: Linux and macOS (POSIX environments with `bash` and POSIX absolute paths; native Windows paths are not supported).
+3. A GitHub App with **Read and write** repository permissions for **Contents**, **Issues**, and **Pull requests**, installed only on the target repositories.
 
 ### 1. Install and run tests
 
@@ -25,23 +27,26 @@ npm test
 
 Skip this step if you are using InstaBox.
 
-Generate a strong shared secret and start the runner on your local machine or server:
+Create a dedicated workspace directory and an owner-only token file inside your dedicated non-root environment:
 
 ```sh
-export RUNNER_TOKEN="$(openssl rand -hex 32)"
+mkdir -p "$HOME/workbench"
+umask 077
+openssl rand -hex 32 > "$HOME/.workbench-runner-token"
+export RUNNER_TOKEN_FILE="$HOME/.workbench-runner-token"
 export RUNNER_ROOT="$HOME/workbench"
 npm run runner
 ```
 
-The runner listens on `http://127.0.0.1:8788` by default (`RUNNER_HOST` / `RUNNER_PORT` to override) and confines all file and command paths to `RUNNER_ROOT`.
+`RUNNER_ROOT` (or `WORKBENCH_HOME`) is required — the runner refuses to start without an explicit, dedicated absolute directory (and rejects `/` or any symbolic-link alias resolving to `/`). You may also pass `RUNNER_TOKEN` directly instead of `RUNNER_TOKEN_FILE`; either way, the runner removes both variables from `process.env` at startup and spawns commands with a minimized environment allowlist.
 
-Expose it to the deployed Worker over HTTPS (for example with Cloudflare Tunnel):
+The runner listens on `http://127.0.0.1:8788` by default (`RUNNER_HOST` / `RUNNER_PORT` to override). Expose it to the deployed Worker over HTTPS (for example with Cloudflare Tunnel):
 
 ```sh
 cloudflared tunnel --url http://127.0.0.1:8788
 ```
 
-Use the resulting HTTPS URL as `RUNNER_URL`, the same `RUNNER_TOKEN`, and the same `$HOME/workbench` path as `WORKBENCH_HOME` in the Worker secrets below.
+Use the resulting HTTPS URL as `RUNNER_URL`, the token from `$HOME/.workbench-runner-token` as `RUNNER_TOKEN`, and the same `$HOME/workbench` path as `WORKBENCH_HOME` in the Worker secrets below.
 
 ### 3. Generate the OAuth password hash
 
@@ -95,6 +100,28 @@ curl https://workbench-mcp.<your-subdomain>.workers.dev/healthz
 
 Both the Worker `/healthz` and local runner `/healthz` endpoints return minimal liveness (`{"ok":true}`) without exposing registered workspaces, paths, or internal diagnostics. Detailed workspace status is available only through authenticated MCP tools.
 
+## Execution trust boundary (Local / self-hosted runner)
+
+The local/self-hosted runner (`runner/server.mjs`) is a **privileged, trusted single-operator execution service**. It is **not** a multi-tenant sandbox and does **not** provide OS-level process or filesystem isolation.
+
+### What the runner enforces
+
+- **Authenticated loopback API**: requires a matching bearer token (`RUNNER_TOKEN_FILE` or `RUNNER_TOKEN`, verified in constant time) on all `/v1/*` endpoints and binds to `127.0.0.1` by default.
+- **API path and initial `cwd` confinement**: requires a dedicated `RUNNER_ROOT` (or `WORKBENCH_HOME`) — rejecting `/` and canonical filesystem-root aliases before creating directories — and rejects lexical escapes (`..`) and symbolic links whose resolved targets point outside `RUNNER_ROOT` on `/v1/files`, `/v1/files/content`, and `/v1/exec` `cwd`.
+- **Minimized child environment**: spawns commands with an explicit allowlist of standard non-secret runtime variables (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`/`TEMP`/`TMP`, locale, `TZ`, `TERM`, XDG paths, and CA bundle paths) plus per-call `envs` injected by the Worker. Host environment variables outside this allowlist — including `RUNNER_TOKEN`, `RUNNER_TOKEN_FILE`, and unrelated host secrets — are not inherited.
+
+### What is NOT isolated (residual same-user boundary)
+
+- **Workspace path and initial `cwd` checks are not an OS sandbox.** Once `/v1/exec` starts a shell or command, that process executes with the full privileges of the OS user running the runner. A command can still access files outside `RUNNER_ROOT`, shell profile files under `HOME`, network sockets, or same-user resources (including a token file readable by that same OS user).
+- **Use OS-level isolation if you need hard boundaries**: run the runner inside a dedicated VM, container, or isolated non-root account that holds no unrelated host data or broad personal credentials, and store management credentials outside the task environment where possible (for example, in a dedicated secret manager or root-only init step before dropping privileges).
+
+### Credential rotation and safe shutdown
+
+- **Rotating `RUNNER_TOKEN`**: generate a new random token (`openssl rand -hex 32`), update `$HOME/.workbench-runner-token` (or `RUNNER_TOKEN`), restart the runner, and update the Worker `RUNNER_TOKEN` secret via `npx cf workers secrets update`.
+- **Revoking OAuth sessions**: rotate `OAUTH_SIGNING_KEY` in Worker secrets to immediately invalidate all issued OAuth access tokens.
+- **Rotating GitHub / Cloudflare credentials**: replace `GITHUB_APP_PRIVATE_KEY` or `CF_API_TOKEN` in Worker secrets; installation tokens minted by the Worker are short-lived and never persisted on the runner host.
+- **Safe shutdown**: stop the runner with `SIGINT` (`Ctrl+C`) or `SIGTERM` (e.g., `kill -TERM <pid>` or `systemctl stop`). Each launched command runs in its own process group tracked by generation; if a command leader exits while same-group descendants remain alive, an active reaper retires the group as soon as no member remains (`ESRCH`). During shutdown, the runner rejects new requests with `503`, sends `SIGTERM` to each surviving tracked process group, escalates to `SIGKILL` after a 2-second grace period if any member remains alive, awaits termination up to a 5-second hard deadline (keeping the event loop alive until drain finishes), and closes the HTTP server. Portable POSIX process-group signaling does not track processes that deliberately create a new session (`setsid`) or protect against an OS PID wrap occurring within a single 25 ms reaper interval after leader exit; use a dedicated container or VM when OS-level process supervision (such as cgroups) is required. Stop the tunnel or reverse proxy as well when taking the runner offline.
+
 ## Environment configuration
 
 ### Worker runtime secrets
@@ -109,8 +136,8 @@ Both the Worker `/healthz` and local runner `/healthz` endpoints return minimal 
 | `INSTABOX_MACHINE_ID` | Conditional | Target InstaBox machine ID (required for `instabox` backend). |
 | `INSTABOX_API_BASE` | Optional | InstaBox API base URL override (defaults to `https://api.instabox.sh`). |
 | `RUNNER_URL` | Conditional | Base URL of the local / self-hosted runner (required for `local` backend, e.g. `https://runner.example.com`). |
-| `RUNNER_TOKEN` | Conditional | Bearer token matching the runner's `RUNNER_TOKEN` (required for `local` backend). |
-| `WORKSPACE_DIR` | Yes | Default fallback working directory on the machine (e.g. `/data/home/workspaces/project-a` or `/home/user/workbench/workspaces/project-a`). |
+| `RUNNER_TOKEN` | Conditional | Bearer token matching the runner's `RUNNER_TOKEN_FILE` or `RUNNER_TOKEN` (required for `local` backend). |
+| `WORKSPACE_DIR` | Yes | Default fallback working directory on the machine (e.g. `/data/home/workspaces/project-a` or `/home/runner/workbench/workspaces/project-a`). |
 | `GITHUB_APP_ID` | Yes | GitHub App ID. |
 | `GITHUB_APP_PRIVATE_KEY` | Yes | GitHub App private key PEM (PKCS#1, PKCS#8, `\n`-escaped, or base64-encoded PEM). |
 | `GITHUB_INSTALLATION_ID` | Optional | GitHub App installation ID (auto-discovered by repository owner when omitted). |
@@ -174,7 +201,7 @@ cp .dev.vars.example .dev.vars
 npm run dev
 ```
 
-For end-to-end local testing without InstaBox, run `npm run runner` in a second terminal and set `EXECUTION_BACKEND=local`, `RUNNER_URL=http://127.0.0.1:8788`, and `RUNNER_TOKEN` in `.dev.vars`.
+For end-to-end local testing without InstaBox, run `npm run runner` in a dedicated non-root environment or temporary directory (`RUNNER_ROOT=$(mktemp -d)`) and set `EXECUTION_BACKEND=local`, `RUNNER_URL=http://127.0.0.1:8788`, `WORKBENCH_HOME`, and `RUNNER_TOKEN` in `.dev.vars`.
 
 ## Adding connectors
 
