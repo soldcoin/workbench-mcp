@@ -9,12 +9,12 @@
 // create_pull_request with an explicit head branch never touches the
 // machine, so it skips the lease rather than waking it for nothing.
 
-import { InstaBoxClient } from "./instabox.js";
+import { createExecutorClient } from "./executor.js";
 import { getInstallationToken, createPullRequest } from "./github.js";
 import { resolveWorkspacePath, truncateOutput, assertBranchName, MAX_OUTPUT_BYTES } from "./util.js";
 import {
   WORKSPACES, getWorkspaces, getWorkspace, getRelayTerms, repoSlug, assertRepoConfigured,
-  makeWorkspaceContext, contextBanner, eventLogPath, HOME_DIR, WORKSPACES_DIR, MACHINE_NAME,
+  makeWorkspaceContext, contextBanner, eventLogPath, resolveHomeDir, resolveWorkspacesDir, MACHINE_NAME,
 } from "./workspaces.js";
 
 export const MAX_EXEC_TIMEOUT = 300;
@@ -531,7 +531,9 @@ const REPO_TOOLS = new Set([
 
 async function callToolInner(name, args, env, deps, ctx) {
   const ws = ctx.workspace;
-  const client = deps.client || new InstaBoxClient(env, { ...deps, workspaceDir: ctx.rootDir });
+  const homeDir = resolveHomeDir(env);
+  const workspacesDir = resolveWorkspacesDir(env);
+  const client = createExecutorClient(env, { ...deps, workspaceDir: ctx.rootDir });
   if (deps.client) client.workspaceDir = ctx.rootDir;
   args = args || {};
   if (name === "cf" && !ws.profile.cf) {
@@ -617,13 +619,13 @@ async function callToolInner(name, args, env, deps, ctx) {
           const wt = ctx.worktree;
           const prep = await client.exec({
             cmd: [
-              `mkdir -p ${WORKSPACES_DIR}/.worktrees/${ws.id}`,
+              `mkdir -p ${workspacesDir}/.worktrees/${ws.id}`,
               wt.location === "internal"
                 ? `grep -qxF '.worktrees/' ${ws.cloneDir}/.git/info/exclude 2>/dev/null || echo '.worktrees/' >> ${ws.cloneDir}/.git/info/exclude`
                 : "true",
               `if [ -d ${wt.rootDir} ]; then echo exists; else git -C ${ws.cloneDir} -c credential.helper='!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f' fetch origin ${ws.baseBranch} && git -C ${ws.cloneDir} worktree add -b ${branch} ${wt.rootDir} origin/${ws.baseBranch} 2>/dev/null || git -C ${ws.cloneDir} worktree add ${wt.rootDir} ${branch}; fi`,
             ].join(" && "),
-            cwd: HOME_DIR,
+            cwd: homeDir,
             envs: { GITHUB_TOKEN: token },
             timeoutSeconds: 180,
             noHistory: true,
@@ -959,7 +961,7 @@ async function callToolInner(name, args, env, deps, ctx) {
             GH_CONFIG_DIR: "/tmp/gh-app-config",
             HC_DAYS: String(days),
             HC_TOOLS: toolsForWorkspace(ws).map((t) => t.name).join(","),
-            HC_EVENT_LOG: eventLogPath(ws),
+            HC_EVENT_LOG: eventLogPath(ws, env),
             ...wbEnvs(ws),
           },
           timeoutSeconds: 180,
@@ -1400,7 +1402,7 @@ async function callToolInner(name, args, env, deps, ctx) {
         const force = args.force === true ? " --force" : "";
         const result = await client.exec({
           cmd: `git -C ${ws.cloneDir} worktree remove${force} ${wt.rootDir} && git -C ${ws.cloneDir} worktree prune && echo removed`,
-          cwd: HOME_DIR,
+          cwd: homeDir,
           timeoutSeconds: 120,
         });
         const { text, isError } = formatExecResult(result);
@@ -1456,21 +1458,21 @@ export async function callTool(name, args, env, deps = {}) {
   } else {
     ws = workspaces["project-a"] || Object.values(workspaces)[0];
   }
-  const ctx = makeWorkspaceContext(ws, args?.worktree, args?.worktree_location);
+  const ctx = makeWorkspaceContext(ws, args?.worktree, args?.worktree_location, env);
   const started = Date.now();
   const execute = () => callToolInner(name, args, env, deps, ctx);
   const result = WRITE_TOOLS.has(name)
     ? await enqueueWrite(`${ws.id}:${ctx.worktree?.slug || "main"}`, execute)
     : await execute();
   try {
-    const client = deps.client || new InstaBoxClient(env, deps);
+    const client = createExecutorClient(env, deps);
     const line = JSON.stringify({
       ts: new Date().toISOString(), tool: name, workspace: ws.id,
       worktree: ctx.worktree?.slug || null, ms: Date.now() - started, ok: !result.isError,
     });
     await client.exec({
-      cmd: `printf '%s\n' '${line.replace(/'/g, `'\\''`)}' >> ${eventLogPath(ws)}`,
-      cwd: HOME_DIR,
+      cmd: `printf '%s\n' '${line.replace(/'/g, `'\\''`)}' >> ${eventLogPath(ws, env)}`,
+      cwd: resolveHomeDir(env),
       timeoutSeconds: 10,
       noHistory: true,
     });
