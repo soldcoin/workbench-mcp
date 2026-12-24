@@ -171,9 +171,7 @@ test("healthz and icon endpoints", async () => {
   const health = await (await handleRequest(
     new Request("https://workbench.example.com/healthz"), ENV,
   )).json();
-  assert.equal(health.ok, true);
-  assert.equal(health.service, "workbench-mcp");
-  assert.deepEqual(health.workspaces, ["project-a", "project-b"]);
+  assert.deepEqual(health, { ok: true });
 
   const icon = await handleRequest(new Request("https://workbench.example.com/icon.png"), ENV);
   assert.equal(icon.status, 200);

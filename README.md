@@ -93,6 +93,8 @@ curl https://workbench.example.com/healthz
 curl https://workbench-mcp.<your-subdomain>.workers.dev/healthz
 ```
 
+Both the Worker `/healthz` and local runner `/healthz` endpoints return minimal liveness (`{"ok":true}`) without exposing registered workspaces, paths, or internal diagnostics. Detailed workspace status is available only through authenticated MCP tools.
+
 ## Environment configuration
 
 ### Worker runtime secrets

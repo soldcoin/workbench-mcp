@@ -192,7 +192,7 @@ export function createRunnerServer({ token, rootDir } = {}) {
     try {
       const url = new URL(req.url || "/", "http://localhost");
       if (req.method === "GET" && url.pathname === "/healthz") {
-        sendJson(res, 200, { ok: true, backend: "local", root: normalizedRoot });
+        sendJson(res, 200, { ok: true });
         return;
       }
 
