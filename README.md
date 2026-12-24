@@ -119,7 +119,7 @@ curl https://workbench-mcp.<your-subdomain>.workers.dev/healthz
 
 ### `WORKSPACES_JSON` example
 
-`cloneDir` is optional and defaults to `<WORKBENCH_HOME>/workspaces/<id>` (`/data/home/workspaces/<id>` when `WORKBENCH_HOME` is unset). `profile.relayTerms` is optional and defaults to built-in English headings and transfer markers; override it to match localized issue templates.
+`cloneDir` is optional and defaults to `<WORKBENCH_HOME>/workspaces/<id>` (`/data/home/workspaces/<id>` when `WORKBENCH_HOME` is unset). `profile.relayTerms` is optional and defaults to built-in English headings, transfer markers, and `health_check` diagnostic terms (`dependencyHeadings`, `passKeywords`, `pendingKeywords`, `productionKeywords`, `capabilityTerms`, `statusLabels`); override any key to match custom or localized issue templates.
 
 ```json
 {

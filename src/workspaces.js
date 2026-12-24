@@ -50,7 +50,7 @@ export function resolveWorkspacesDir(env) {
 export const DEFAULT_RELAY_TERMS = Object.freeze({
   relayHeadings: Object.freeze(["Current relay"]),
   crossHeadings: Object.freeze(["Cross-issue todo"]),
-  transferMarkers: Object.freeze(["[transfer", "transfer #"]),
+  transferMarkers: Object.freeze(["[transfer", "transfer #", "[handoff", "handoff #"]),
   holderKeys: Object.freeze(["Current holder", "holder"]),
   transferPatterns: Object.freeze([
     "moved to\\s*#\\d+",
@@ -58,8 +58,14 @@ export const DEFAULT_RELAY_TERMS = Object.freeze({
     "integration acceptance",
   ]),
   negationPatterns: Object.freeze([
-    "\\bno (?:cross-issue )?(?:transfer|todo)s?\\b",
+    "\\bno (?:cross-issue )?(?:transfer|handoff|todo)s?\\b",
   ]),
+  dependencyHeadings: Object.freeze(["Upstream dependencies", "Blocked by", "Dependencies"]),
+  passKeywords: Object.freeze(["verified", "passed", "pass", "live verified", "confirmed"]),
+  pendingKeywords: Object.freeze(["pending", "awaiting", "todo", "not yet", "unverified", "tbd"]),
+  productionKeywords: Object.freeze(["live", "production", "prod", "staging", "deployed", "end-to-end", "e2e"]),
+  capabilityTerms: Object.freeze([]),
+  statusLabels: Object.freeze(["s:ready", "s:doing", "s:review", "s:blocked"]),
 });
 
 export const WORKSPACES = Object.freeze({
@@ -147,6 +153,12 @@ const RELAY_TERM_KEYS = new Set([
   "holderKeys",
   "transferPatterns",
   "negationPatterns",
+  "dependencyHeadings",
+  "passKeywords",
+  "pendingKeywords",
+  "productionKeywords",
+  "capabilityTerms",
+  "statusLabels",
 ]);
 
 const NON_EMPTY_RELAY_TERM_KEYS = new Set(["relayHeadings", "crossHeadings"]);
