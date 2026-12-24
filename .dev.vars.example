@@ -16,8 +16,9 @@
 # EXECUTION_BACKEND=instabox
 
 # Optional: base home directory on the execution host (defaults to /data/home).
-# Set this to a writable path on your local machine or server in local mode.
-# WORKBENCH_HOME=/home/user/workbench
+# In local mode, point this to a dedicated non-root workspace directory matching
+# RUNNER_ROOT (not a personal home directory with unrelated host data).
+# WORKBENCH_HOME=/home/runner/workbench
 
 # --- Option A: InstaBox execution backend ---
 INSTABOX_API_KEY=replace-with-your-instabox-api-key
@@ -27,11 +28,13 @@ WORKSPACE_DIR=/data/home/workspaces/project-a
 # INSTABOX_API_BASE=https://api.instabox.sh
 
 # --- Option B: Local / self-hosted execution backend ---
+# Note: the local runner is a privileged single-operator service (not an OS sandbox).
+# Run it in a dedicated non-root VM, container, or isolated account.
 # EXECUTION_BACKEND=local
 # RUNNER_URL=https://runner.example.com
 # RUNNER_TOKEN=replace-with-a-long-random-runner-token
-# WORKBENCH_HOME=/home/user/workbench
-# WORKSPACE_DIR=/home/user/workbench/workspaces/project-a
+# WORKBENCH_HOME=/home/runner/workbench
+# WORKSPACE_DIR=/home/runner/workbench/workspaces/project-a
 
 # GitHub App (installed on every workspace repo)
 GITHUB_APP_ID=000000

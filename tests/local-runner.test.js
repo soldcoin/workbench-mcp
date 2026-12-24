@@ -8,11 +8,11 @@ import { InstaBoxClient } from "../src/instabox.js";
 import { LocalRunnerClient } from "../src/local-runner.js";
 import { resolveHomeDir, resolveWorkspacesDir, getWorkspaces, makeWorkspaceContext, eventLogPath } from "../src/workspaces.js";
 import { callTool } from "../src/tools.js";
-import { createRunnerServer } from "../runner/server.mjs";
+import { createRunnerServer, buildChildEnv, resolveRunnerToken } from "../runner/server.mjs";
 
-async function startTempRunner(token = "test-runner-token-123") {
+async function startTempRunner(token = "test-runner-token-123", opts = {}) {
   const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-local-runner-"));
-  const server = createRunnerServer({ token, rootDir });
+  const server = createRunnerServer({ token, rootDir, baseEnv: opts.baseEnv });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   const baseUrl = `http://127.0.0.1:${addr.port}`;
@@ -89,8 +89,66 @@ test("WORKBENCH_HOME overrides default cloneDir, external worktree root, and eve
   assert.equal(eventLogPath(ws, env), "/tmp/custom-home/.workbench-events-project-a.jsonl");
 });
 
+test("createRunnerServer fails closed on missing token, missing rootDir, relative rootDir, or filesystem root", () => {
+  assert.throws(() => createRunnerServer({ rootDir: "/tmp/wb" }), /RUNNER_TOKEN/);
+  assert.throws(() => createRunnerServer({ token: "synthetic-tok" }), /RUNNER_ROOT/);
+  assert.throws(() => createRunnerServer({ token: "synthetic-tok", rootDir: "relative/dir" }), /RUNNER_ROOT/);
+  assert.throws(() => createRunnerServer({ token: "synthetic-tok", rootDir: "/" }), /filesystem root/);
+});
+
+test("resolveRunnerToken supports RUNNER_TOKEN_FILE and fails closed when missing or empty", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-token-file-"));
+  try {
+    const tokenFile = path.join(dir, "token");
+    await fs.writeFile(tokenFile, "synthetic-file-token-canary\n", "utf8");
+    assert.equal(resolveRunnerToken({ RUNNER_TOKEN_FILE: tokenFile }), "synthetic-file-token-canary");
+
+    const emptyFile = path.join(dir, "empty");
+    await fs.writeFile(emptyFile, "   \n", "utf8");
+    assert.throws(() => resolveRunnerToken({ RUNNER_TOKEN_FILE: emptyFile }), /RUNNER_TOKEN_FILE is empty/);
+
+    assert.equal(resolveRunnerToken({ RUNNER_TOKEN: "synthetic-env-token" }), "synthetic-env-token");
+    assert.throws(() => resolveRunnerToken({}), /RUNNER_TOKEN or RUNNER_TOKEN_FILE is required/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildChildEnv minimizes inherited host environment and excludes runner management credentials", () => {
+  const baseEnv = {
+    PATH: "/usr/bin:/bin",
+    HOME: "/tmp/synthetic-home",
+    LANG: "C.UTF-8",
+    RUNNER_TOKEN: "synthetic-runner-secret-canary",
+    RUNNER_TOKEN_FILE: "/tmp/synthetic-token-file",
+    RUNNER_ROOT: "/tmp/synthetic-root",
+    SYNTHETIC_CLOUD_SECRET: "canary-must-not-inherit",
+    GITHUB_APP_PRIVATE_KEY: "canary-key-must-not-inherit",
+  };
+  const childEnv = buildChildEnv(baseEnv, { GH_TOKEN: "synthetic-per-call-token" });
+  assert.equal(childEnv.PATH, "/usr/bin:/bin");
+  assert.equal(childEnv.HOME, "/tmp/synthetic-home");
+  assert.equal(childEnv.LANG, "C.UTF-8");
+  assert.equal(childEnv.GH_TOKEN, "synthetic-per-call-token");
+  assert.equal("RUNNER_TOKEN" in childEnv, false);
+  assert.equal("RUNNER_TOKEN_FILE" in childEnv, false);
+  assert.equal("RUNNER_ROOT" in childEnv, false);
+  assert.equal("SYNTHETIC_CLOUD_SECRET" in childEnv, false);
+  assert.equal("GITHUB_APP_PRIVATE_KEY" in childEnv, false);
+
+  assert.throws(() => buildChildEnv(baseEnv, ["not-an-object"]), /must be a JSON object/);
+  assert.throws(() => buildChildEnv(baseEnv, { BAD: 123 }), /must be a string/);
+});
+
 test("local runner server handles healthz, auth, exec, readFile, writeFile, and root confinement", async () => {
-  const runner = await startTempRunner("secret-token-xyz");
+  const runner = await startTempRunner("secret-token-xyz", {
+    baseEnv: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      RUNNER_TOKEN: "secret-token-xyz",
+      SYNTHETIC_HOST_SECRET: "canary-host-secret-must-not-leak",
+    },
+  });
   try {
     // Public healthz
     const hz = await fetch(`${runner.baseUrl}/healthz`);
@@ -127,15 +185,15 @@ test("local runner server handles healthz, auth, exec, readFile, writeFile, and 
     assert.equal(partial.truncated, true);
     assert.equal(partial.totalBytes, 16);
 
-    // exec with cmd, envs, and non-zero exit code
+    // exec with cmd, explicit per-call envs, and stripped host/management envs
     const execOk = await client.exec({
-      cmd: "printf '%s' \"$DEMO_VAR\"",
+      cmd: "printf '%s|%s|%s' \"$DEMO_VAR\" \"${RUNNER_TOKEN:-unset}\" \"${SYNTHETIC_HOST_SECRET:-unset}\"",
       cwd: runner.rootDir,
       envs: { DEMO_VAR: "hello-local" },
       timeoutSeconds: 15,
     });
     assert.equal(execOk.exitCode, 0);
-    assert.equal(execOk.stdout, "hello-local");
+    assert.equal(execOk.stdout, "hello-local|unset|unset");
     assert.equal(execOk.timedOut, false);
 
     const execFail = await client.exec({
@@ -146,12 +204,82 @@ test("local runner server handles healthz, auth, exec, readFile, writeFile, and 
     assert.equal(execFail.exitCode, 7);
     assert.match(execFail.stderr, /boom/);
 
-    // Root confinement rejects escapes on read, write, and exec
-    await assert.rejects(() => client.readFile("/etc/hosts", 1024), /-> 403/);
-    await assert.rejects(() => client.writeFile("/tmp/wb-escape-test.txt", "x"), /-> 403/);
-    await assert.rejects(() => client.exec({ cmd: "pwd", cwd: "/tmp" }), /-> 403/);
+    // Invalid JSON body shapes return controlled 400
+    const badExec = await fetch(`${runner.baseUrl}/v1/exec`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${runner.token}`,
+        "Content-Type": "application/json",
+      },
+      body: "null",
+    });
+    assert.equal(badExec.status, 400);
+
+    // Root confinement rejects lexical escapes on read, write, and exec
+    await assert.rejects(() => client.readFile("/etc/hosts", 1024), /-> 403.*not an OS sandbox/);
+    await assert.rejects(() => client.writeFile("/tmp/wb-escape-test.txt", "x"), /-> 403.*not an OS sandbox/);
+    await assert.rejects(() => client.exec({ cmd: "pwd", cwd: "/tmp" }), /-> 403.*not an OS sandbox/);
   } finally {
     await runner.close();
+  }
+});
+
+test("local runner rejects out-of-root symbolic links on read, write, and exec cwd while permitting in-root links", async () => {
+  const runner = await startTempRunner("symlink-runner-token");
+  const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-outside-canary-"));
+  try {
+    const outsideFile = path.join(outsideDir, "canary.txt");
+    await fs.writeFile(outsideFile, "synthetic-outside-canary", "utf8");
+
+    const wsDir = path.join(runner.rootDir, "workspaces", "demo");
+    await fs.mkdir(wsDir, { recursive: true });
+
+    // In-root real file + in-root symlink (should be permitted)
+    const inRootReal = path.join(wsDir, "real.txt");
+    await fs.writeFile(inRootReal, "in-root-content", "utf8");
+    const inRootLink = path.join(wsDir, "in-root-link.txt");
+    await fs.symlink(inRootReal, inRootLink);
+
+    // Out-of-root file symlink, directory symlink, and dangling symlink (all must be rejected)
+    const escapeFileLink = path.join(wsDir, "escape-file.txt");
+    await fs.symlink(outsideFile, escapeFileLink);
+
+    const escapeDirLink = path.join(wsDir, "escape-dir");
+    await fs.symlink(outsideDir, escapeDirLink);
+
+    const danglingEscapeLink = path.join(wsDir, "dangling-escape.txt");
+    const outsideNewTarget = path.join(outsideDir, "should-not-be-created.txt");
+    await fs.symlink(outsideNewTarget, danglingEscapeLink);
+
+    const client = new LocalRunnerClient({
+      RUNNER_URL: runner.baseUrl,
+      RUNNER_TOKEN: runner.token,
+      WORKSPACE_DIR: wsDir,
+    });
+
+    // Permitted in-root symlink read and write succeed
+    const okRead = await client.readFile(inRootLink, 1024);
+    assert.equal(okRead.text, "in-root-content");
+    await client.writeFile(inRootLink, "updated-via-in-root-link");
+    assert.equal(await fs.readFile(inRootReal, "utf8"), "updated-via-in-root-link");
+
+    // Out-of-root file symlink: reject read and write
+    await assert.rejects(() => client.readFile(escapeFileLink, 1024), /-> 403.*symbolic link/);
+    await assert.rejects(() => client.writeFile(escapeFileLink, "tamper"), /-> 403.*symbolic link/);
+    assert.equal(await fs.readFile(outsideFile, "utf8"), "synthetic-outside-canary");
+
+    // Out-of-root directory symlink: reject read, nested write, and exec cwd
+    await assert.rejects(() => client.readFile(path.join(escapeDirLink, "canary.txt"), 1024), /-> 403.*symbolic link/);
+    await assert.rejects(() => client.writeFile(path.join(escapeDirLink, "sub", "new.txt"), "tamper"), /-> 403.*symbolic link/);
+    await assert.rejects(() => client.exec({ cmd: "pwd", cwd: escapeDirLink }), /-> 403.*symbolic link/);
+
+    // Dangling symlink pointing outside RUNNER_ROOT: reject read and write without creating target
+    await assert.rejects(() => client.readFile(danglingEscapeLink, 1024), /-> 403.*symbolic link/);
+    await assert.rejects(() => client.writeFile(danglingEscapeLink, "tamper"), /-> 403.*symbolic link/);
+    await assert.rejects(() => fs.access(outsideNewTarget));
+  } finally {
+    await runner.close();
+    await fs.rm(outsideDir, { recursive: true, force: true });
   }
 });
 
