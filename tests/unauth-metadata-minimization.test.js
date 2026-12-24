@@ -204,3 +204,68 @@ test("local runner /healthz returns minimal liveness without leaking root path",
     await fs.rm(rootDir, { recursive: true, force: true });
   }
 });
+
+test("async OAuth route rejections return generic 500 when signing config is missing", async () => {
+  const noKeyEnv = {
+    MAIN_HOST: "hub.example.test",
+    WORKSPACES_JSON: JSON.stringify(CANARY_WORKSPACES),
+  };
+  const registerRes = await dumpResponse(
+    await handleRequest(
+      new Request("https://hub.example.test/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ redirect_uris: ["https://client.example.test/cb"] }),
+      }),
+      noKeyEnv,
+    ),
+  );
+  assert.equal(registerRes.status, 500);
+  assert.deepEqual(JSON.parse(registerRes.text), { error: "server_error" });
+  assertNoLeaks(registerRes, [...FORBIDDEN_ALL, "OAUTH_SIGNING_KEY"], "missing signing key /oauth/register");
+
+  const authorizeRes = await dumpResponse(
+    await handleRequest(
+      new Request("https://hub.example.test/oauth/authorize?client_id=abc.def&redirect_uri=https://client.example.test/cb"),
+      noKeyEnv,
+    ),
+  );
+  assert.equal(authorizeRes.status, 500);
+  assert.deepEqual(JSON.parse(authorizeRes.text), { error: "server_error" });
+  assertNoLeaks(authorizeRes, [...FORBIDDEN_ALL, "OAUTH_SIGNING_KEY"], "missing signing key /oauth/authorize");
+});
+
+test("OAuth registration validates body shape with controlled 400 and preserves valid registration", async () => {
+  for (const rawBody of ["null", "[]", "\"string\"", "123", "{not-json"]) {
+    const res = await dumpResponse(
+      await handleRequest(
+        new Request("https://hub.example.test/oauth/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: rawBody,
+        }),
+        CANARY_ENV,
+      ),
+    );
+    assert.equal(res.status, 400, `expected 400 for body ${rawBody}`);
+    const parsed = JSON.parse(res.text);
+    assert.equal(parsed.error, "invalid_client_metadata");
+    assertNoLeaks(res, FORBIDDEN_ALL, `invalid register body ${rawBody}`);
+  }
+
+  const okRes = await handleRequest(
+    new Request("https://hub.example.test/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Test Client",
+        redirect_uris: ["https://client.example.test/callback"],
+      }),
+    }),
+    CANARY_ENV,
+  );
+  assert.equal(okRes.status, 201);
+  const okJson = await okRes.json();
+  assert.ok(typeof okJson.client_id === "string" && okJson.client_id.includes("."));
+  assert.deepEqual(okJson.redirect_uris, ["https://client.example.test/callback"]);
+});

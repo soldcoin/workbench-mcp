@@ -142,6 +142,9 @@ export function protectedResourceMetadata(origin, route) {
 export async function handleRegister(request, env) {
   let body;
   try { body = await request.json(); } catch { return oauthError("invalid_client_metadata", "JSON body required"); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return oauthError("invalid_client_metadata", "JSON object body required");
+  }
   const redirectUris = body.redirect_uris;
   if (!Array.isArray(redirectUris) || redirectUris.length === 0 || redirectUris.some((u) => typeof u !== "string")) {
     return oauthError("invalid_client_metadata", "redirect_uris (non-empty string array) is required");
@@ -224,7 +227,8 @@ export async function handleApprovePage(request, env) {
 }
 
 export async function handleApproveSubmit(request, env) {
-  const form = await request.formData();
+  const form = await request.formData().catch(() => null);
+  if (!form) return new Response("Invalid form submission.", { status: 400 });
   const pending = await verifyBlob(env, String(form.get("txn") || ""), "txn");
   if (!pending) return new Response("Authorization request expired.", { status: 400 });
   if (!(await verifyPassword(env, String(form.get("password") || "")))) {

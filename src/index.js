@@ -174,14 +174,14 @@ export async function handleRequest(request, env = {}, deps = {}) {
         return json(authorizationServerMetadata(origin));
       case "/oauth/register":
         if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
-        return handleRegister(request, env);
+        return await handleRegister(request, env);
       case "/oauth/authorize":
-        return handleAuthorize(request, env, origin);
+        return await handleAuthorize(request, env, origin);
       case "/oauth/approve":
-        return request.method === "POST" ? handleApproveSubmit(request, env) : handleApprovePage(request, env);
+        return await (request.method === "POST" ? handleApproveSubmit(request, env) : handleApprovePage(request, env));
       case "/oauth/token":
         if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
-        return handleToken(request, env);
+        return await handleToken(request, env);
       default:
         break;
     }
@@ -214,7 +214,7 @@ export async function handleRequest(request, env = {}, deps = {}) {
       if (!route) {
         return json({ error: "not_found" }, 404);
       }
-      return handleMcp(request, env, deps, route);
+      return await handleMcp(request, env, deps, route);
     }
 
     return new Response("Not Found", { status: 404 });
