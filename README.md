@@ -1,15 +1,17 @@
 # workbench-mcp
 
-`workbench-mcp` is a multi-workspace [MCP](https://modelcontextprotocol.io) server running on a single Cloudflare Worker. Each connector URL pins one repository workspace, protects it with single-operator OAuth 2.1, and runs composite Git, GitHub, and shell tools on an [InstaBox](https://instabox.sh) machine using short-lived GitHub App installation tokens.
+`workbench-mcp` is a multi-workspace [MCP](https://modelcontextprotocol.io) server running on a single Cloudflare Worker. Each connector URL pins one repository workspace, protects it with single-operator OAuth 2.1, and runs composite Git, GitHub, and shell tools on either an [InstaBox](https://instabox.sh) machine or your own local machine / self-hosted server using short-lived GitHub App installation tokens.
 
-All workspace definitions, governance terms, and hostnames are configured through Worker environment secrets, so personal repositories and domains stay outside the codebase.
+All workspace definitions, governance terms, execution backend settings, and hostnames are configured through Worker environment secrets, so personal repositories and domains stay outside the codebase.
 
 ## Deployment
 
 ### Prerequisites
 
 1. A Cloudflare account.
-2. An InstaBox machine with `git`, `python3`, and `node` available (`gh` and `cf` are installed automatically by `init_workspace` when needed).
+2. An execution environment with `git`, `python3`, and `node` available (`gh` and `cf` are installed automatically by `init_workspace` when needed) — choose **either**:
+   - **Option A (InstaBox)**: an InstaBox machine.
+   - **Option B (Local / self-hosted)**: your own local machine or VPS running the included runner (`npm run runner`), reachable by the Worker over HTTPS (for example via Cloudflare Tunnel or a reverse proxy).
 3. A GitHub App with **Read and write** repository permissions for **Contents**, **Issues**, and **Pull requests**, installed on each target repository.
 
 ### 1. Install and run tests
@@ -19,7 +21,29 @@ npm install
 npm test
 ```
 
-### 2. Generate the OAuth password hash
+### 2. (Option B only) Start the local / self-hosted runner
+
+Skip this step if you are using InstaBox.
+
+Generate a strong shared secret and start the runner on your local machine or server:
+
+```sh
+export RUNNER_TOKEN="$(openssl rand -hex 32)"
+export RUNNER_ROOT="$HOME/workbench"
+npm run runner
+```
+
+The runner listens on `http://127.0.0.1:8788` by default (`RUNNER_HOST` / `RUNNER_PORT` to override) and confines all file and command paths to `RUNNER_ROOT`.
+
+Expose it to the deployed Worker over HTTPS (for example with Cloudflare Tunnel):
+
+```sh
+cloudflared tunnel --url http://127.0.0.1:8788
+```
+
+Use the resulting HTTPS URL as `RUNNER_URL`, the same `RUNNER_TOKEN`, and the same `$HOME/workbench` path as `WORKBENCH_HOME` in the Worker secrets below.
+
+### 3. Generate the OAuth password hash
 
 ```sh
 python3 - <<'EOF'
@@ -31,7 +55,7 @@ print("pbkdf2_sha256:10000:%s:%s" % (base64.b64encode(salt).decode(), base64.b64
 EOF
 ```
 
-### 3. Configure Worker secrets
+### 4. Configure Worker secrets
 
 ```sh
 npx cf workers secrets update
@@ -39,7 +63,7 @@ npx cf workers secrets update
 
 Paste values for the secrets listed in [Environment configuration](#environment-configuration). Leave optional secrets empty if unused.
 
-### 4. Deploy the Worker
+### 5. Deploy the Worker
 
 Deploy to `*.workers.dev` (path mode `/mcp/<workspace>`):
 
@@ -61,7 +85,7 @@ WORKBENCH_WORKERS_DEV="false" \
 npm run deploy
 ```
 
-### 5. Verify health
+### 6. Verify health
 
 ```sh
 curl https://workbench.example.com/healthz
@@ -77,10 +101,14 @@ curl https://workbench-mcp.<your-subdomain>.workers.dev/healthz
 | --- | --- | --- |
 | `WORKSPACES_JSON` | Optional | JSON map of workspaces (see example below). Falls back to built-in `project-a` / `project-b` examples when unset; fails closed on invalid JSON or missing required fields. |
 | `MAIN_HOST` | Optional | Bare main hostname (e.g. `workbench.example.com`). Derived from the request `Host` when unset. |
-| `INSTABOX_API_KEY` | Yes | InstaBox API key. |
-| `INSTABOX_MACHINE_ID` | Yes | Target InstaBox machine ID. |
-| `WORKSPACE_DIR` | Yes | Default fallback working directory on the machine (e.g. `/data/home/workspaces/project-a`). |
+| `EXECUTION_BACKEND` | Optional | Execution backend: `instabox` or `local`. Auto-detects `instabox` when InstaBox secrets are set, or `local` when only `RUNNER_URL` is set; fails closed on invalid values. |
+| `WORKBENCH_HOME` | Optional | Base directory on the execution host (defaults to `/data/home`). Workspace clones default to `<WORKBENCH_HOME>/workspaces/<id>`. |
+| `INSTABOX_API_KEY` | Conditional | InstaBox API key (required for `instabox` backend). |
+| `INSTABOX_MACHINE_ID` | Conditional | Target InstaBox machine ID (required for `instabox` backend). |
 | `INSTABOX_API_BASE` | Optional | InstaBox API base URL override (defaults to `https://api.instabox.sh`). |
+| `RUNNER_URL` | Conditional | Base URL of the local / self-hosted runner (required for `local` backend, e.g. `https://runner.example.com`). |
+| `RUNNER_TOKEN` | Conditional | Bearer token matching the runner's `RUNNER_TOKEN` (required for `local` backend). |
+| `WORKSPACE_DIR` | Yes | Default fallback working directory on the machine (e.g. `/data/home/workspaces/project-a` or `/home/user/workbench/workspaces/project-a`). |
 | `GITHUB_APP_ID` | Yes | GitHub App ID. |
 | `GITHUB_APP_PRIVATE_KEY` | Yes | GitHub App private key PEM (PKCS#1, PKCS#8, `\n`-escaped, or base64-encoded PEM). |
 | `GITHUB_INSTALLATION_ID` | Optional | GitHub App installation ID (auto-discovered by repository owner when omitted). |
@@ -91,7 +119,7 @@ curl https://workbench-mcp.<your-subdomain>.workers.dev/healthz
 
 ### `WORKSPACES_JSON` example
 
-`cloneDir` is optional and defaults to `/data/home/workspaces/<id>`. `profile.relayTerms` is optional and defaults to built-in English headings and transfer markers; override it to match localized issue templates.
+`cloneDir` is optional and defaults to `<WORKBENCH_HOME>/workspaces/<id>` (`/data/home/workspaces/<id>` when `WORKBENCH_HOME` is unset). `profile.relayTerms` is optional and defaults to built-in English headings and transfer markers; override it to match localized issue templates.
 
 ```json
 {
@@ -143,6 +171,8 @@ jq -c . workspaces.local.json
 cp .dev.vars.example .dev.vars
 npm run dev
 ```
+
+For end-to-end local testing without InstaBox, run `npm run runner` in a second terminal and set `EXECUTION_BACKEND=local`, `RUNNER_URL=http://127.0.0.1:8788`, and `RUNNER_TOKEN` in `.dev.vars`.
 
 ## Adding connectors
 

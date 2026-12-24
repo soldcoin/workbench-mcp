@@ -4,18 +4,34 @@
 
 # Optional: externalized workspace registry JSON (falls back to the built-in
 # example registry in src/workspaces.js when unset; fails closed on invalid JSON
-# or missing required fields; cloneDir defaults to /data/home/workspaces/<id>).
+# or missing required fields; cloneDir defaults to <WORKBENCH_HOME>/workspaces/<id>).
 # WORKSPACES_JSON={"project-a":{"repoOwner":"example-owner","repoName":"project-a","baseBranch":"master","gitUserName":"example-user","gitUserEmail":"dev@example.com","profile":{"governance":"full","labels":true,"relay":true,"cf":true,"charterFile":"AGENTS.md","mapFile":"docs/MAP.md"}},"project-b":{"repoOwner":"example-owner","repoName":"project-b","baseBranch":"main","gitUserName":"example-user","gitUserEmail":"dev@example.com","profile":{"governance":"light"}}}
 
 # Optional: explicit main hostname (derived from request Host when unset)
 # MAIN_HOST=workbench.example.com
 
-# InstaBox execution machine (required; no defaults in code)
+# Execution backend: "instabox" or "local"
+# Optional when unambiguous (auto-detects instabox if INSTABOX_* is set, or
+# local if only RUNNER_URL is set).
+# EXECUTION_BACKEND=instabox
+
+# Optional: base home directory on the execution host (defaults to /data/home).
+# Set this to a writable path on your local machine or server in local mode.
+# WORKBENCH_HOME=/home/user/workbench
+
+# --- Option A: InstaBox execution backend ---
 INSTABOX_API_KEY=replace-with-your-instabox-api-key
 INSTABOX_MACHINE_ID=replace-with-your-instabox-machine-id
 WORKSPACE_DIR=/data/home/workspaces/project-a
 # Optional: override the InstaBox API base URL
 # INSTABOX_API_BASE=https://api.instabox.sh
+
+# --- Option B: Local / self-hosted execution backend ---
+# EXECUTION_BACKEND=local
+# RUNNER_URL=https://runner.example.com
+# RUNNER_TOKEN=replace-with-a-long-random-runner-token
+# WORKBENCH_HOME=/home/user/workbench
+# WORKSPACE_DIR=/home/user/workbench/workspaces/project-a
 
 # GitHub App (installed on every workspace repo)
 GITHUB_APP_ID=000000

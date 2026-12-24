@@ -1,1 +1,19 @@
-{"description":"Multi-workspace MCP bridge on a Cloudflare Worker: one Worker, many pinned workspaces, composite tools for approval-heavy MCP clients","devDependencies":{"@cloudflare/vite-plugin":"^2.2.0","cf":"latest","vite":"^8.4.4"},"license":"MIT","name":"workbench-mcp","scripts":{"build":"cf build","deploy":"cf deploy","dev":"cf dev","test":"node --test tests/*.test.js"},"type":"module","version":"1.0.0"}
+{
+  "name": "workbench-mcp",
+  "version": "1.0.0",
+  "description": "Multi-workspace MCP bridge on a Cloudflare Worker: one Worker, many pinned workspaces, composite tools for approval-heavy MCP clients",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build": "cf build",
+    "deploy": "cf deploy",
+    "dev": "cf dev",
+    "runner": "node runner/server.mjs",
+    "test": "node --test tests/*.test.js"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.0",
+    "cf": "latest",
+    "vite": "^8.4.4"
+  }
+}

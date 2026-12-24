@@ -23,8 +23,13 @@ export default defineConfig({
     env: {
       WORKSPACES_JSON: bindings.secret(),
       MAIN_HOST: bindings.secret(),
+      EXECUTION_BACKEND: bindings.secret(),
+      WORKBENCH_HOME: bindings.secret(),
       INSTABOX_API_KEY: bindings.secret(),
       INSTABOX_MACHINE_ID: bindings.secret(),
+      INSTABOX_API_BASE: bindings.secret(),
+      RUNNER_URL: bindings.secret(),
+      RUNNER_TOKEN: bindings.secret(),
       WORKSPACE_DIR: bindings.secret(),
       GITHUB_APP_ID: bindings.secret(),
       GITHUB_APP_PRIVATE_KEY: bindings.secret(),

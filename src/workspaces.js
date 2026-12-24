@@ -21,6 +21,32 @@ export const MACHINE_NAME = "workbench-machine"; // display name; bridge calls b
 export const HOME_DIR = "/data/home";
 export const WORKSPACES_DIR = `${HOME_DIR}/workspaces`; // all project clones live under here
 
+export function resolveHomeDir(env) {
+  const raw = env?.WORKBENCH_HOME;
+  if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) {
+    return HOME_DIR;
+  }
+  if (typeof raw !== "string" || !raw.startsWith("/")) {
+    throw new Error(`invalid WORKBENCH_HOME: ${JSON.stringify(raw)} (must be an absolute path starting with "/")`);
+  }
+  if (/[\0\r\n]/.test(raw)) {
+    throw new Error("invalid WORKBENCH_HOME: contains control characters");
+  }
+  const trimmed = raw.replace(/\/+$/, "");
+  if (!trimmed) {
+    throw new Error('invalid WORKBENCH_HOME: must not be "/"');
+  }
+  const segments = trimmed.split("/").slice(1);
+  if (segments.some((s) => !s || s === "." || s === "..")) {
+    throw new Error('invalid WORKBENCH_HOME: must be normalised without "." or ".." segments');
+  }
+  return trimmed;
+}
+
+export function resolveWorkspacesDir(env) {
+  return `${resolveHomeDir(env)}/workspaces`;
+}
+
 export const DEFAULT_RELAY_TERMS = Object.freeze({
   relayHeadings: Object.freeze(["Current relay"]),
   crossHeadings: Object.freeze(["Cross-issue todo"]),
@@ -173,9 +199,9 @@ export function getRelayTerms(ws) {
   return ws?.profile?.relayTerms ? normalizeRelayTerms(ws.profile.relayTerms) : DEFAULT_RELAY_TERMS;
 }
 
-function validateCloneDir(cloneDir, id) {
+function validateCloneDir(cloneDir, id, workspacesDir = WORKSPACES_DIR) {
   if (cloneDir === undefined || cloneDir === null) {
-    return `${WORKSPACES_DIR}/${id}`;
+    return `${workspacesDir}/${id}`;
   }
   if (typeof cloneDir !== "string" || !cloneDir.startsWith("/")) {
     throw new Error(`invalid WORKSPACES_JSON (${id}): cloneDir must be an absolute path starting with "/"`);
@@ -201,7 +227,7 @@ function requireNonEmptyString(obj, field, id) {
   return obj[field].trim();
 }
 
-function normalizeWorkspaceEntry(key, item) {
+function normalizeWorkspaceEntry(key, item, workspacesDir = WORKSPACES_DIR) {
   if (!WORKSPACE_ID_RE.test(key)) {
     throw new Error(
       `invalid WORKSPACES_JSON: workspace id ${JSON.stringify(key)} must be lowercase alphanumeric/hyphens`,
@@ -260,7 +286,7 @@ function normalizeWorkspaceEntry(key, item) {
     throw new Error(`invalid WORKSPACES_JSON (${key}): baseBranch ${err.message}`);
   }
 
-  const cloneDir = validateCloneDir(item.cloneDir, key);
+  const cloneDir = validateCloneDir(item.cloneDir, key, workspacesDir);
   const gitUserName = requireNonEmptyString(item, "gitUserName", key);
   const gitUserEmail = requireNonEmptyString(item, "gitUserEmail", key);
 
@@ -332,7 +358,7 @@ function normalizeWorkspaceEntry(key, item) {
   });
 }
 
-export function parseWorkspacesJson(raw) {
+export function parseWorkspacesJson(raw, workspacesDir = WORKSPACES_DIR) {
   if (typeof raw !== "string") {
     throw new Error("invalid WORKSPACES_JSON: expected a JSON string");
   }
@@ -351,27 +377,34 @@ export function parseWorkspacesJson(raw) {
   }
   const registry = {};
   for (const [key, item] of entries) {
-    registry[key] = normalizeWorkspaceEntry(key, item);
+    registry[key] = normalizeWorkspaceEntry(key, item, workspacesDir);
   }
   return Object.freeze(registry);
 }
 
-let cachedRawWorkspaces = null;
+let cachedWorkspacesKey = null;
 let cachedWorkspaces = null;
 
 export function getWorkspaces(env) {
+  const workspacesDir = resolveWorkspacesDir(env);
   const raw = env?.WORKSPACES_JSON;
   if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) {
-    return WORKSPACES;
+    if (workspacesDir === WORKSPACES_DIR) return WORKSPACES;
+    const derived = {};
+    for (const [id, ws] of Object.entries(WORKSPACES)) {
+      derived[id] = Object.freeze({ ...ws, cloneDir: `${workspacesDir}/${id}` });
+    }
+    return Object.freeze(derived);
   }
   if (typeof raw !== "string") {
     throw new Error("invalid WORKSPACES_JSON: expected a JSON string");
   }
-  if (raw === cachedRawWorkspaces && cachedWorkspaces) {
+  const cacheKey = `${workspacesDir}\0${raw}`;
+  if (cacheKey === cachedWorkspacesKey && cachedWorkspaces) {
     return cachedWorkspaces;
   }
-  const registry = parseWorkspacesJson(raw);
-  cachedRawWorkspaces = raw;
+  const registry = parseWorkspacesJson(raw, workspacesDir);
+  cachedWorkspacesKey = cacheKey;
   cachedWorkspaces = registry;
   return registry;
 }
@@ -532,10 +565,10 @@ export function assertWorktreeSlug(slug) {
 // package.json rarely changes). location "external":
 // /data/home/workspaces/.worktrees/<workspace>/<slug> — fully separate tree; needs its
 // own dependency install, the escape hatch for dependency-changing tasks.
-export function worktreeRootDir(ws, slug, location = "internal") {
+export function worktreeRootDir(ws, slug, location = "internal", env) {
   assertWorktreeSlug(slug);
   if (location === "internal") return `${ws.cloneDir}/.worktrees/${slug}`;
-  if (location === "external") return `${WORKSPACES_DIR}/.worktrees/${ws.id}/${slug}`;
+  if (location === "external") return `${resolveWorkspacesDir(env)}/.worktrees/${ws.id}/${slug}`;
   throw new Error(`invalid worktree location: ${JSON.stringify(location)} (internal|external)`);
 }
 
@@ -543,13 +576,13 @@ export function worktreeRootDir(ws, slug, location = "internal") {
 // optional tool argument: a slug string, or undefined for the main clone.
 // `locationArg` only matters with a slug. branch is filled in by tools
 // that read it from git; it is part of the context shape from the start.
-export function makeWorkspaceContext(ws, worktreeArg, locationArg) {
+export function makeWorkspaceContext(ws, worktreeArg, locationArg, env) {
   if (worktreeArg === undefined || worktreeArg === null || worktreeArg === "") {
     return { workspace: ws, worktree: null, rootDir: ws.cloneDir, branch: null };
   }
   const slug = assertWorktreeSlug(worktreeArg);
   const location = locationArg || "internal";
-  const rootDir = worktreeRootDir(ws, slug, location);
+  const rootDir = worktreeRootDir(ws, slug, location, env);
   return { workspace: ws, worktree: { slug, location, rootDir }, rootDir, branch: null };
 }
 
@@ -558,8 +591,8 @@ export function contextBanner(ctx) {
   return `[workbench workspace=${ctx.workspace.id}${wt} root=${ctx.rootDir}]`;
 }
 
-export function eventLogPath(ws) {
-  return `${HOME_DIR}/.workbench-events-${ws.id}.jsonl`;
+export function eventLogPath(ws, env) {
+  return `${resolveHomeDir(env)}/.workbench-events-${ws.id}.jsonl`;
 }
 
 // Server instructions per workspace (returned from initialize).
