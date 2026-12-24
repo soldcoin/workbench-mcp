@@ -1,0 +1,31 @@
+# Copy to .dev.vars for local development, or set each name as a Worker
+# secret in production (npx cf workers secrets update). Placeholder values
+# only -- never commit real credentials or personal workspace configs.
+
+# Optional: externalized workspace registry JSON (falls back to the built-in
+# example registry in src/workspaces.js when unset; fails closed on invalid JSON
+# or missing required fields; cloneDir defaults to /data/home/workspaces/<id>).
+# WORKSPACES_JSON={"project-a":{"repoOwner":"example-owner","repoName":"project-a","baseBranch":"master","gitUserName":"example-user","gitUserEmail":"dev@example.com","profile":{"governance":"full","labels":true,"relay":true,"cf":true,"charterFile":"AGENTS.md","mapFile":"docs/MAP.md"}},"project-b":{"repoOwner":"example-owner","repoName":"project-b","baseBranch":"main","gitUserName":"example-user","gitUserEmail":"dev@example.com","profile":{"governance":"light"}}}
+
+# Optional: explicit main hostname (derived from request Host when unset)
+# MAIN_HOST=workbench.example.com
+
+# InstaBox execution machine (required; no defaults in code)
+INSTABOX_API_KEY=replace-with-your-instabox-api-key
+INSTABOX_MACHINE_ID=replace-with-your-instabox-machine-id
+WORKSPACE_DIR=/data/home/workspaces/project-a
+# Optional: override the InstaBox API base URL
+# INSTABOX_API_BASE=https://api.instabox.sh
+
+# GitHub App (installed on every workspace repo)
+GITHUB_APP_ID=000000
+GITHUB_APP_PRIVATE_KEY=replace-with-github-app-private-key-pem
+GITHUB_INSTALLATION_ID=00000000
+
+# OAuth (single-operator admin password model)
+OAUTH_SIGNING_KEY=replace-with-a-long-random-string
+MCP_OAUTH_PASSWORD_HASH=pbkdf2_sha256:10000:replace-with-salt-b64:replace-with-hash-b64
+
+# Cloudflare cf tool (only needed for workspaces with profile.cf = true)
+CF_API_TOKEN=replace-with-scoped-cloudflare-api-token
+CF_ACCOUNT_ID=replace-with-cloudflare-account-id

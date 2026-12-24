@@ -1,0 +1,109 @@
+// Shared helpers: encoding, truncation, workspace path confinement.
+
+export const MAX_OUTPUT_BYTES = 30 * 1024; // ~30KB back to Gemini per tool call
+
+export function base64UrlEncode(bytes) {
+  const buf = bytes instanceof Uint8Array ? bytes : new TextEncoder().encode(String(bytes));
+  let bin = "";
+  for (const b of buf) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function base64UrlDecodeToBytes(str) {
+  const b64 = str.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(str.length / 4) * 4, "=");
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function base64UrlDecodeToString(str) {
+  return new TextDecoder().decode(base64UrlDecodeToBytes(str));
+}
+
+export function randomToken(bytes = 32) {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return base64UrlEncode(buf);
+}
+
+export async function sha256Hex(value) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Truncate a string to at most maxBytes of UTF-8, keeping the head and the
+// tail (half the budget each) with a marker in the middle when cut. Test
+// failures and build errors usually sit at the end of the output, so a
+// head-only cut would drop exactly the part the model needs.
+export function truncateOutput(text, maxBytes = MAX_OUTPUT_BYTES) {
+  const str = String(text ?? "");
+  const encoded = new TextEncoder().encode(str);
+  if (encoded.length <= maxBytes) return { text: str, truncated: false, totalBytes: encoded.length };
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const headBytes = Math.floor(maxBytes / 2);
+  const tailBytes = maxBytes - headBytes;
+  const head = decoder.decode(encoded.slice(0, headBytes));
+  const tail = decoder.decode(encoded.slice(encoded.length - tailBytes));
+  const omitted = encoded.length - maxBytes;
+  return {
+    text: `${head}\n…[truncated: omitted ${omitted} of ${encoded.length} bytes; showing first ${headBytes} and last ${tailBytes} bytes]…\n${tail}`,
+    truncated: true,
+    totalBytes: encoded.length,
+  };
+}
+
+// Resolve a tool-supplied relative path inside the workspace.
+// Rejects absolute paths, NUL, backslashes and any ".." escape after
+// normalisation. Returns the absolute path on the InstaBox machine.
+// Note: this is lexical confinement only; the InstaBox files API follows
+// symlinks, so a symlink planted inside the workspace could still point
+// out. The workspace is a git clone we control; see README unverified-items list.
+export function resolveWorkspacePath(workspaceDir, relPath) {
+  if (typeof relPath !== "string" || relPath.length === 0) {
+    throw new Error("path is required");
+  }
+  if (relPath.includes("\0") || relPath.includes("\\")) {
+    throw new Error(`invalid path: ${JSON.stringify(relPath)}`);
+  }
+  if (relPath.startsWith("/") || /^[A-Za-z]:/.test(relPath)) {
+    throw new Error(`absolute paths are not allowed: ${relPath}`);
+  }
+  const parts = [];
+  for (const seg of relPath.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length === 0) throw new Error(`path escapes workspace: ${relPath}`);
+      parts.pop();
+      continue;
+    }
+    parts.push(seg);
+  }
+  if (parts.length === 0) throw new Error(`path must name a file inside the workspace: ${relPath}`);
+  const base = workspaceDir.replace(/\/+$/, "");
+  return `${base}/${parts.join("/")}`;
+}
+
+// Validate a git branch name we are about to push / open a PR from.
+export function assertBranchName(branch) {
+  if (
+    typeof branch !== "string" ||
+    branch.length === 0 ||
+    branch.length > 200 ||
+    !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch) ||
+    branch.includes("..") ||
+    branch.endsWith("/") ||
+    branch.endsWith(".lock")
+  ) {
+    throw new Error(`invalid branch name: ${JSON.stringify(branch)}`);
+  }
+  return branch;
+}
+
+export function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
