@@ -37,6 +37,7 @@ const MAX_FILE_WRITE_BYTES = 5 * 1024 * 1024;
 const MAX_STREAM_CAPTURE = 512 * 1024;
 const DEFAULT_SHUTDOWN_GRACE_MS = 2000;
 const DEFAULT_SHUTDOWN_HARD_TIMEOUT_MS = 5000;
+const PROCESS_GROUP_POLL_MS = 25;
 
 export const CHILD_ENV_ALLOWLIST = Object.freeze([
   "PATH",
@@ -129,26 +130,44 @@ function resolveCanonicalRootBeforeCreate(normalizedRoot, fsOps, seen = new Set(
   }
 }
 
-function signalProcessGroup(child, signal) {
-  if (!child) return;
-  // Always attempt signaling the process group even if the leader has already
-  // exited, so surviving shell descendants in the group receive escalation.
-  if (Number.isInteger(child.pid) && child.pid > 0) {
+function isProcessGroupAlive(pgid) {
+  if (!Number.isInteger(pgid) || pgid <= 0) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process group exists even if un-signalable; ESRCH means no member remains.
+    return err.code === "EPERM";
+  }
+}
+
+// Returns true if the process group was still reachable, false if ESRCH (no members left).
+function signalProcessGroupById(pgid, signal, fallbackChild = null) {
+  if (Number.isInteger(pgid) && pgid > 0) {
     try {
-      process.kill(-child.pid, signal);
-      return;
+      process.kill(-pgid, signal);
+      return true;
     } catch (err) {
-      if (err.code === "ESRCH") return;
-      // Fall through to direct child.kill if process group signaling is unsupported.
+      if (err.code === "ESRCH") return false;
+      // Fall through to direct child.kill only if process-group signaling is unsupported.
     }
   }
-  if (child.exitCode === null && child.signalCode === null) {
+  if (fallbackChild && fallbackChild.exitCode === null && fallbackChild.signalCode === null) {
     try {
-      child.kill(signal);
+      fallbackChild.kill(signal);
+      return true;
     } catch {
-      /* ignore */
+      return false;
     }
   }
+  return false;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
 }
 
 export function resolveRunnerToken(env = process.env) {
@@ -351,7 +370,7 @@ async function resolveConfinedPath(targetPath, rootInfo) {
   return resolveRealOrNearestAncestor(resolved, rootInfo);
 }
 
-function runCommand({ cmd, argv, cwd, envs, timeoutSeconds = 60, baseEnv = process.env, activeChildren }) {
+function runCommand({ cmd, argv, cwd, envs, timeoutSeconds = 60, baseEnv = process.env, activeChildren, activeGroups }) {
   return new Promise((resolve, reject) => {
     const clampedTimeout = Math.max(1, Math.min(300, Number(timeoutSeconds) || 60));
     let spawnEnv;
@@ -377,15 +396,18 @@ function runCommand({ cmd, argv, cwd, envs, timeoutSeconds = 60, baseEnv = proce
       return;
     }
 
-    // Spawn in its own process group so timeouts and safe shutdown can signal
-    // both the command and its ordinary shell descendants.
+    // Spawn in its own process group so timeouts and safe shutdown can track
+    // and signal both the command and its ordinary shell/child descendants
+    // even when descendants redirect stdio.
     const child = spawn(command, args, {
       cwd,
       env: spawnEnv,
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
     });
+    const pgid = Number.isInteger(child.pid) && child.pid > 0 ? child.pid : null;
     if (activeChildren) activeChildren.add(child);
+    if (activeGroups && pgid) activeGroups.set(pgid, { child });
 
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -394,13 +416,23 @@ function runCommand({ cmd, argv, cwd, envs, timeoutSeconds = 60, baseEnv = proce
     let truncated = false;
     let timedOut = false;
     let settled = false;
+    let timeoutKillTimer = null;
 
     const timer = setTimeout(() => {
       timedOut = true;
-      signalProcessGroup(child, "SIGTERM");
-      setTimeout(() => {
-        signalProcessGroup(child, "SIGKILL");
-      }, DEFAULT_SHUTDOWN_GRACE_MS).unref();
+      if (pgid) {
+        const alive = signalProcessGroupById(pgid, "SIGTERM", child);
+        if (alive) {
+          timeoutKillTimer = setTimeout(() => {
+            if (isProcessGroupAlive(pgid)) {
+              signalProcessGroupById(pgid, "SIGKILL", child);
+            }
+          }, DEFAULT_SHUTDOWN_GRACE_MS);
+          timeoutKillTimer.unref?.();
+        }
+      } else {
+        signalProcessGroupById(null, "SIGTERM", child);
+      }
     }, clampedTimeout * 1000);
 
     child.stdout.on("data", (chunk) => {
@@ -427,7 +459,11 @@ function runCommand({ cmd, argv, cwd, envs, timeoutSeconds = 60, baseEnv = proce
 
     child.on("error", (err) => {
       clearTimeout(timer);
+      clearTimeout(timeoutKillTimer);
       if (activeChildren) activeChildren.delete(child);
+      if (activeGroups && pgid && !isProcessGroupAlive(pgid)) {
+        activeGroups.delete(pgid);
+      }
       if (settled) return;
       settled = true;
       const wrapped = new Error(`failed to spawn command: ${err.message}`);
@@ -438,6 +474,13 @@ function runCommand({ cmd, argv, cwd, envs, timeoutSeconds = 60, baseEnv = proce
     child.on("close", (code) => {
       clearTimeout(timer);
       if (activeChildren) activeChildren.delete(child);
+      // Only release the tracked process group if no same-group member remains
+      // alive. Once ESRCH is observed, the entry is dropped immediately so a
+      // later reused PGID is never signaled.
+      if (activeGroups && pgid && !isProcessGroupAlive(pgid)) {
+        clearTimeout(timeoutKillTimer);
+        activeGroups.delete(pgid);
+      }
       if (settled) return;
       settled = true;
       resolve({
@@ -481,6 +524,7 @@ export function createRunnerServer({ token, rootDir, baseEnv, fsOps } = {}) {
   }
   const rootInfo = { normalizedRoot, realRoot };
   const activeChildren = new Set();
+  const activeGroups = new Map();
   let shuttingDown = false;
   let shutdownPromise = null;
 
@@ -536,6 +580,7 @@ export function createRunnerServer({ token, rootDir, baseEnv, fsOps } = {}) {
           timeoutSeconds: body.timeoutSeconds,
           baseEnv: baseEnv || process.env,
           activeChildren,
+          activeGroups,
         });
         sendJson(res, 200, result);
         return;
@@ -622,8 +667,9 @@ export function createRunnerServer({ token, rootDir, baseEnv, fsOps } = {}) {
   });
 
   server.terminateActiveChildren = (signal = "SIGTERM") => {
-    for (const child of activeChildren) {
-      signalProcessGroup(child, signal);
+    for (const [pgid, entry] of activeGroups) {
+      const alive = signalProcessGroupById(pgid, signal, entry.child);
+      if (!alive) activeGroups.delete(pgid);
     }
   };
 
@@ -640,71 +686,74 @@ export function createRunnerServer({ token, rootDir, baseEnv, fsOps } = {}) {
         : Promise.resolve();
       server.closeIdleConnections?.();
 
+      // Take a shutdown-specific snapshot of launched process groups that are
+      // currently alive. Track each group independently of leader/stdio closure
+      // and drop a PGID as soon as ESRCH is observed so reused PGIDs are never signaled.
+      const liveGroups = new Map();
+      for (const [pgid, entry] of activeGroups) {
+        if (isProcessGroupAlive(pgid)) {
+          liveGroups.set(pgid, entry.child);
+        } else {
+          activeGroups.delete(pgid);
+        }
+      }
+
+      const pruneDeadGroups = () => {
+        for (const pgid of liveGroups.keys()) {
+          if (!isProcessGroupAlive(pgid)) {
+            liveGroups.delete(pgid);
+            activeGroups.delete(pgid);
+          }
+        }
+      };
+
+      const waitForGroupsToDrain = async (deadlineMs) => {
+        while (Date.now() < deadlineMs) {
+          pruneDeadGroups();
+          if (liveGroups.size === 0 && activeChildren.size === 0) return;
+          await sleep(Math.min(PROCESS_GROUP_POLL_MS, Math.max(1, deadlineMs - Date.now())));
+        }
+        pruneDeadGroups();
+      };
+
       let escalated = false;
-      const children = Array.from(activeChildren);
-      if (children.length > 0) {
-        for (const child of children) {
-          signalProcessGroup(child, "SIGTERM");
+      if (liveGroups.size > 0) {
+        const startedAt = Date.now();
+        for (const [pgid, child] of liveGroups) {
+          const alive = signalProcessGroupById(pgid, "SIGTERM", child);
+          if (!alive) {
+            liveGroups.delete(pgid);
+            activeGroups.delete(pgid);
+          }
         }
 
-        // Wait for "close" (not "exit") so shell descendants that keep stdout/stderr
-        // pipes open are still tracked and escalated to SIGKILL if they ignore SIGTERM.
-        const waitAllClosed = Promise.all(
-          children.map(
-            (child) =>
-              new Promise((resolve) => {
-                if (!activeChildren.has(child)) {
-                  resolve();
-                  return;
-                }
-                const done = () => resolve();
-                child.once("close", done);
-                child.once("error", done);
-              }),
-          ),
-        );
+        await waitForGroupsToDrain(startedAt + graceMs);
 
-        let graceTimer;
-        let hardTimer;
-        try {
-          await Promise.race([
-            waitAllClosed,
-            new Promise((resolve) => {
-              graceTimer = setTimeout(resolve, graceMs);
-              graceTimer.unref?.();
-            }),
-          ]);
-
-          if (activeChildren.size > 0) {
-            escalated = true;
-            for (const child of activeChildren) {
-              signalProcessGroup(child, "SIGKILL");
+        if (liveGroups.size > 0) {
+          escalated = true;
+          for (const [pgid, child] of liveGroups) {
+            const alive = signalProcessGroupById(pgid, "SIGKILL", child);
+            if (!alive) {
+              liveGroups.delete(pgid);
+              activeGroups.delete(pgid);
             }
-            const remainingMs = Math.max(200, hardTimeoutMs - graceMs);
-            await Promise.race([
-              waitAllClosed,
-              new Promise((resolve) => {
-                hardTimer = setTimeout(resolve, remainingMs);
-                hardTimer.unref?.();
-              }),
-            ]);
           }
-        } finally {
-          clearTimeout(graceTimer);
-          clearTimeout(hardTimer);
+          const hardDeadline = Math.max(Date.now() + 200, startedAt + hardTimeoutMs);
+          await waitForGroupsToDrain(hardDeadline);
         }
       }
 
       server.closeAllConnections?.();
       await Promise.race([
         closeServerPromise,
-        new Promise((resolve) => {
-          const t = setTimeout(resolve, 500);
-          t.unref?.();
-        }),
+        sleep(500),
       ]);
 
-      return { exitedCleanly: activeChildren.size === 0, escalated };
+      pruneDeadGroups();
+      return {
+        exitedCleanly: liveGroups.size === 0 && activeChildren.size === 0,
+        escalated,
+      };
     })();
 
     return shutdownPromise;

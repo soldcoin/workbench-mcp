@@ -423,7 +423,7 @@ test("safe shutdown rejects new work with 503 and escalates SIGTERM-ignoring chi
 });
 
 for (const signal of ["SIGTERM", "SIGINT"]) {
-  test(`real CLI runner ${signal} shutdown escalates stubborn commands and stops shell descendants`, async () => {
+  test(`real CLI runner ${signal} shutdown escalates stubborn commands and inherited-stdio descendants`, async () => {
     const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), `wb-cli-${signal.toLowerCase()}-`));
     const token = `synthetic-cli-token-${signal.toLowerCase()}`;
     const { child, baseUrl } = await spawnCliRunner(rootDir, token);
@@ -432,7 +432,7 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
       const markerFile = path.join(rootDir, "marker.txt");
       const client = new LocalRunnerClient({ RUNNER_URL: baseUrl, RUNNER_TOKEN: token, WORKSPACE_DIR: rootDir });
 
-      // Test argv SIGTERM-ignoring process for SIGTERM, and bash shell with descendant for SIGINT
+      // Test argv SIGTERM-ignoring process for SIGTERM, and bash shell with inherited-stdio descendant for SIGINT
       const execReq = signal === "SIGTERM"
         ? {
             argv: [
@@ -467,6 +467,55 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
       await fs.rm(rootDir, { recursive: true, force: true });
     }
   });
+}
+
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  for (const launcher of ["node-argv", "bash-redirect"]) {
+    test(`real CLI runner ${signal} shutdown escalates redirected-stdio ${launcher} descendants after leader exit`, async () => {
+      const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), `wb-cli-redir-${signal.toLowerCase()}-${launcher}-`));
+      const token = `synthetic-redir-${signal.toLowerCase()}-${launcher}`;
+      const { child, baseUrl } = await spawnCliRunner(rootDir, token);
+      try {
+        const readyFile = path.join(rootDir, "ready.txt");
+        const markerFile = path.join(rootDir, "marker.txt");
+        const client = new LocalRunnerClient({ RUNNER_URL: baseUrl, RUNNER_TOKEN: token, WORKSPACE_DIR: rootDir });
+
+        const descendantCode = `const fs = require("node:fs"); process.on("SIGTERM", () => {}); process.on("SIGINT", () => {}); fs.writeFileSync(${JSON.stringify(readyFile)}, "ok"); setTimeout(() => fs.writeFileSync(${JSON.stringify(markerFile)}, "survived"), 3200);`;
+        const execReq = launcher === "node-argv"
+          ? {
+              argv: [
+                process.execPath,
+                "-e",
+                `const { spawn } = require("node:child_process"); const c = spawn(process.execPath, ["-e", ${JSON.stringify(descendantCode)}], { stdio: "ignore" }); c.on("exit", () => process.exit(0));`,
+              ],
+              cwd: rootDir,
+              timeoutSeconds: 30,
+            }
+          : {
+              cmd: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(descendantCode)} >/dev/null 2>&1 & wait`,
+              cwd: rootDir,
+              timeoutSeconds: 30,
+            };
+
+        const inFlight = client.exec(execReq).catch(() => null);
+        await waitForFile(readyFile);
+
+        const exitPromise = new Promise((resolve) => child.once("exit", (code, sig) => resolve({ code, sig })));
+        child.kill(signal);
+
+        const { code } = await exitPromise;
+        assert.equal(code, 0);
+        await inFlight;
+
+        // Wait past the 3.2s timer and verify redirected-stdio descendant was escalated and killed
+        await new Promise((r) => setTimeout(r, 1500));
+        await assert.rejects(() => fs.access(markerFile));
+      } finally {
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        await fs.rm(rootDir, { recursive: true, force: true });
+      }
+    });
+  }
 }
 
 test("callTool runs end-to-end against local execution backend via Worker env", async () => {
