@@ -11,6 +11,7 @@ import { LocalRunnerClient } from "../src/local-runner.js";
 import { resolveHomeDir, resolveWorkspacesDir, getWorkspaces, makeWorkspaceContext, eventLogPath } from "../src/workspaces.js";
 import { callTool } from "../src/tools.js";
 import { createRunnerServer, buildChildEnv, resolveRunnerToken, ProcessGroupRegistry } from "../runner/server.mjs";
+import { parseLinuxProcStat, inspectLinuxProcessGroup } from "../runner/process-groups.mjs";
 
 const RUNNER_SCRIPT = fileURLToPath(new URL("../runner/server.mjs", import.meta.url));
 
@@ -266,6 +267,153 @@ test("ProcessGroupRegistry actively retires vanished groups so reused PGIDs and 
   assert.equal(outcome.exitedCleanly, true);
   assert.equal(outcome.escalated, false);
   assert.deepEqual(deliveredSignals, []);
+});
+
+test("parseLinuxProcStat parses state, ppid, and pgrp even with spaces and parentheses in comm", () => {
+  assert.deepEqual(
+    parseLinuxProcStat("4201 (node (worker) helper) Z 1 4200 4200 0 -1 4194304\n"),
+    { state: "Z", ppid: 1, pgrp: 4200 },
+  );
+  assert.deepEqual(
+    parseLinuxProcStat("4202 (bash) S 4200 4200 4200 0 -1 4194304"),
+    { state: "S", ppid: 4200, pgrp: 4200 },
+  );
+  assert.equal(parseLinuxProcStat("malformed stat line"), null);
+  assert.equal(parseLinuxProcStat("4202 (only-two) Z 1"), null);
+});
+
+test("ProcessGroupRegistry on Linux treats zombie-only groups as drained while keeping live+zombie groups alive", async () => {
+  const procRoot = await fs.mkdtemp(path.join(os.tmpdir(), "wb-fake-proc-"));
+  try {
+    const pgid = 55100;
+    const writeStat = async (pid, comm, state, pgrp) => {
+      const dir = path.join(procRoot, String(pid));
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, "stat"), `${pid} (${comm}) ${state} 1 ${pgrp} ${pgrp} 0 -1\n`, "utf8");
+    };
+
+    // Unrelated live process + one zombie member + one live member in pgid
+    await writeStat(1, "init", "S", 1);
+    await writeStat(55101, "node (descendant)", "Z", pgid);
+    await writeStat(55102, "node", "S", pgid);
+
+    assert.equal(inspectLinuxProcessGroup(pgid, { procDir: procRoot }), "live");
+
+    const deliveredSignals = [];
+    const registry = new ProcessGroupRegistry({
+      platform: "linux",
+      procDir: procRoot,
+      reapIntervalMs: 15,
+      pollIntervalMs: 15,
+      signalFn: (pid, sig) => {
+        // Simulate Linux container where kill(-pgid, 0) keeps succeeding because
+        // PID 1 does not reap the zombie in pgid even after SIGKILL.
+        if (sig === 0) {
+          if (pid === -pgid) return;
+          const err = new Error("ESRCH");
+          err.code = "ESRCH";
+          throw err;
+        }
+        deliveredSignals.push({ pid, sig });
+        if (pid === -pgid && sig === "SIGKILL") {
+          // Live descendant terminates and becomes an unreaped zombie (Z).
+          fs.writeFile(
+            path.join(procRoot, "55102", "stat"),
+            `55102 (node) Z 1 ${pgid} ${pgid} 0 -1\n`,
+            "utf8",
+          ).catch(() => {});
+        }
+      },
+    });
+
+    const entry = registry.register({ pid: pgid, exitCode: 0, signalCode: null, kill: () => {} });
+    registry.onLeaderClose(entry);
+
+    // Mixed live + zombie group must remain active
+    assert.equal(registry.isGroupAlive(pgid), true);
+    assert.equal(entry.retired, false);
+
+    // Shutdown sends SIGTERM, waits through graceMs while live member survives,
+    // escalates to SIGKILL, and drains cleanly once only zombies remain.
+    const startedAt = Date.now();
+    const outcome = await registry.shutdown({ graceMs: 120, hardTimeoutMs: 2000 });
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(outcome.exitedCleanly, true);
+    assert.equal(outcome.escalated, true);
+    assert.equal(entry.retired, true);
+    assert.equal(registry.activeCount, 0);
+    assert.equal(inspectLinuxProcessGroup(pgid, { procDir: procRoot }), "zombie-only");
+    assert.deepEqual(deliveredSignals, [
+      { pid: -pgid, sig: "SIGTERM" },
+      { pid: -pgid, sig: "SIGKILL" },
+    ]);
+    assert.ok(elapsedMs >= 100 && elapsedMs < 1500, `expected drain right after SIGKILL, got ${elapsedMs}ms`);
+  } finally {
+    await fs.rm(procRoot, { recursive: true, force: true });
+  }
+});
+
+test("ProcessGroupRegistry fails safe when Linux /proc is unreadable, unavailable, or lacks an entry while kill(0) succeeds", async () => {
+  const pgid = 66100;
+  const registry = new ProcessGroupRegistry({
+    platform: "linux",
+    procDir: "/nonexistent-proc-dir-for-test",
+    signalFn: (pid, sig) => {
+      if (sig === 0 && pid === -pgid) return;
+      const err = new Error("ESRCH");
+      err.code = "ESRCH";
+      throw err;
+    },
+  });
+
+  // Unreadable /proc must fall back to POSIX kill(-pgid, 0) instead of declaring dead
+  assert.equal(registry.isGroupAlive(pgid), true);
+  assert.equal(registry.isGroupAlive(pgid + 1), false);
+
+  // Readable /proc with no entry for pgid: fail safe if re-probe still succeeds,
+  // and return false if re-probe confirms ESRCH (group vanished mid-scan).
+  const procRoot = await fs.mkdtemp(path.join(os.tmpdir(), "wb-fake-proc-absent-"));
+  try {
+    await fs.mkdir(path.join(procRoot, "1"), { recursive: true });
+    await fs.writeFile(path.join(procRoot, "1", "stat"), "1 (init) S 0 1 1 0 -1\n", "utf8");
+
+    let probes = 0;
+    const stillAliveRegistry = new ProcessGroupRegistry({
+      platform: "linux",
+      procDir: procRoot,
+      signalFn: (pid, sig) => {
+        if (sig === 0 && pid === -pgid) {
+          probes++;
+          return;
+        }
+        const err = new Error("ESRCH");
+        err.code = "ESRCH";
+        throw err;
+      },
+    });
+    assert.equal(stillAliveRegistry.isGroupAlive(pgid), true);
+    assert.equal(probes, 2);
+
+    let vanishedProbes = 0;
+    const vanishedMidScanRegistry = new ProcessGroupRegistry({
+      platform: "linux",
+      procDir: procRoot,
+      signalFn: (pid, sig) => {
+        if (sig === 0 && pid === -pgid) {
+          vanishedProbes++;
+          if (vanishedProbes === 1) return;
+        }
+        const err = new Error("ESRCH");
+        err.code = "ESRCH";
+        throw err;
+      },
+    });
+    assert.equal(vanishedMidScanRegistry.isGroupAlive(pgid), false);
+    assert.equal(vanishedProbes, 2);
+  } finally {
+    await fs.rm(procRoot, { recursive: true, force: true });
+  }
 });
 
 test("local runner server handles healthz, auth, exec, readFile, writeFile, and root confinement", async () => {
