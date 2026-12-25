@@ -20,24 +20,19 @@ export default defineConfig({
     ...(customDomains.length > 0 ? { domains: customDomains } : {}),
     workersDev,
     observability: { enabled: true },
+    // Only declare unconditionally required runtime secrets here: cf compiles
+    // every bindings.secret() entry into secrets.required, blocking deployment
+    // when absent. Optional and backend-specific secrets (WORKSPACES_JSON,
+    // MAIN_HOST, EXECUTION_BACKEND, WORKBENCH_HOME, INSTABOX_API_KEY,
+    // INSTABOX_MACHINE_ID, INSTABOX_API_BASE, RUNNER_URL, RUNNER_TOKEN,
+    // GITHUB_INSTALLATION_ID, CF_API_TOKEN, CF_ACCOUNT_ID) are preserved across
+    // deploys by cf and read from env at runtime; see README.md and .dev.vars.example.
     env: {
-      WORKSPACES_JSON: bindings.secret(),
-      MAIN_HOST: bindings.secret(),
-      EXECUTION_BACKEND: bindings.secret(),
-      WORKBENCH_HOME: bindings.secret(),
-      INSTABOX_API_KEY: bindings.secret(),
-      INSTABOX_MACHINE_ID: bindings.secret(),
-      INSTABOX_API_BASE: bindings.secret(),
-      RUNNER_URL: bindings.secret(),
-      RUNNER_TOKEN: bindings.secret(),
       WORKSPACE_DIR: bindings.secret(),
       GITHUB_APP_ID: bindings.secret(),
       GITHUB_APP_PRIVATE_KEY: bindings.secret(),
-      GITHUB_INSTALLATION_ID: bindings.secret(),
       OAUTH_SIGNING_KEY: bindings.secret(),
       MCP_OAUTH_PASSWORD_HASH: bindings.secret(),
-      CF_API_TOKEN: bindings.secret(),
-      CF_ACCOUNT_ID: bindings.secret(),
     },
   },
 });

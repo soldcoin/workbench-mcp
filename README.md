@@ -66,7 +66,7 @@ EOF
 npx cf workers secrets update
 ```
 
-Paste values for the secrets listed in [Environment configuration](#environment-configuration). Leave optional secrets empty if unused.
+Set the required secrets and any conditional/optional secrets needed for your chosen execution backend from [Environment configuration](#environment-configuration). `cloudflare.config.ts` enforces only the five universally required secrets at deploy time; optional and backend-specific secrets are preserved across deploys when configured on the Worker and may be omitted when unused.
 
 ### 5. Deploy the Worker
 

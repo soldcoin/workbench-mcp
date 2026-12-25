@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { generateKeyPairSync } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { handleRequest } from "../src/index.js";
@@ -472,4 +473,38 @@ test("MAIN_HOST derivation, Host header forwarding, and workers.dev path mode", 
     resolveWorkspaceRoute("https://service-beta.other.example/mcp", pinnedEnv),
     null,
   );
+});
+
+test("cloudflare.config.ts only marks unconditionally required secrets with bindings.secret()", () => {
+  const configSource = fs.readFileSync(new URL("../cloudflare.config.ts", import.meta.url), "utf8");
+  const declared = Array.from(
+    configSource.matchAll(/^\s*([A-Z0-9_]+)\s*:\s*bindings\.secret\(\)\s*,?\s*$/gm),
+    (m) => m[1],
+  ).sort();
+
+  assert.deepEqual(declared, [
+    "GITHUB_APP_ID",
+    "GITHUB_APP_PRIVATE_KEY",
+    "MCP_OAUTH_PASSWORD_HASH",
+    "OAUTH_SIGNING_KEY",
+    "WORKSPACE_DIR",
+  ]);
+
+  const optionalOrConditional = [
+    "WORKSPACES_JSON",
+    "MAIN_HOST",
+    "EXECUTION_BACKEND",
+    "WORKBENCH_HOME",
+    "INSTABOX_API_KEY",
+    "INSTABOX_MACHINE_ID",
+    "INSTABOX_API_BASE",
+    "RUNNER_URL",
+    "RUNNER_TOKEN",
+    "GITHUB_INSTALLATION_ID",
+    "CF_API_TOKEN",
+    "CF_ACCOUNT_ID",
+  ];
+  for (const name of optionalOrConditional) {
+    assert.equal(declared.includes(name), false, `${name} must not be a required bindings.secret()`);
+  }
 });
