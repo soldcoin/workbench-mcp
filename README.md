@@ -62,11 +62,24 @@ EOF
 
 ### 4. Configure Worker secrets
 
+Set each secret by name using `cf workers secrets update <SECRET_NAME> --type secret_text`. Omitting `--text` causes `cf` to prompt interactively with masked input (or read from stdin in non-interactive shells), keeping secret values out of shell history and process arguments:
+
 ```sh
-npx cf workers secrets update
+# Set one named secret interactively (prompts securely for the value):
+npx cf workers secrets update WORKSPACE_DIR --type secret_text
+
+# Or redirect a file / multi-line value (such as a GitHub App PEM key):
+npx cf workers secrets update GITHUB_APP_PRIVATE_KEY --type secret_text < path/to/github-app.pem
 ```
 
-Paste values for the secrets listed in [Environment configuration](#environment-configuration). Leave optional secrets empty if unused.
+Repeat `npx cf workers secrets update <SECRET_NAME> --type secret_text` for every secret needed by your deployment (see [Environment configuration](#environment-configuration)):
+
+- **Always required** (enforced by `cloudflare.config.ts` at deploy time): `WORKSPACE_DIR`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `OAUTH_SIGNING_KEY`, `MCP_OAUTH_PASSWORD_HASH`.
+- **Option A (InstaBox)**: `INSTABOX_API_KEY`, `INSTABOX_MACHINE_ID` (plus optional `EXECUTION_BACKEND`, `INSTABOX_API_BASE`).
+- **Option B (Local / self-hosted runner)**: `RUNNER_URL`, `RUNNER_TOKEN`, `WORKBENCH_HOME` (plus optional `EXECUTION_BACKEND` set to `local`).
+- **Optional / feature-specific**: `WORKSPACES_JSON`, `MAIN_HOST`, `GITHUB_INSTALLATION_ID`, and `CF_API_TOKEN` / `CF_ACCOUNT_ID` (only for workspaces with `profile.cf = true`).
+
+`cloudflare.config.ts` enforces only the five universally required secrets at deploy time; optional and backend-specific secrets are preserved across deploys when configured on the Worker and may be omitted when unused. You can verify the configured secret names at any time with `npx cf workers secrets list`.
 
 ### 5. Deploy the Worker
 
@@ -117,9 +130,9 @@ The local/self-hosted runner (`runner/server.mjs`) is a **privileged, trusted si
 
 ### Credential rotation and safe shutdown
 
-- **Rotating `RUNNER_TOKEN`**: generate a new random token (`openssl rand -hex 32`), update `$HOME/.workbench-runner-token` (or `RUNNER_TOKEN`), restart the runner, and update the Worker `RUNNER_TOKEN` secret via `npx cf workers secrets update`.
-- **Revoking OAuth sessions**: rotate `OAUTH_SIGNING_KEY` in Worker secrets to immediately invalidate all issued OAuth access tokens.
-- **Rotating GitHub / Cloudflare credentials**: replace `GITHUB_APP_PRIVATE_KEY` or `CF_API_TOKEN` in Worker secrets; installation tokens minted by the Worker are short-lived and never persisted on the runner host.
+- **Rotating `RUNNER_TOKEN`**: generate a new random token (`openssl rand -hex 32`), update `$HOME/.workbench-runner-token` (or `RUNNER_TOKEN`), restart the runner, and update the Worker secret via `npx cf workers secrets update RUNNER_TOKEN --type secret_text`.
+- **Revoking OAuth sessions**: rotate `OAUTH_SIGNING_KEY` via `npx cf workers secrets update OAUTH_SIGNING_KEY --type secret_text` to immediately invalidate all issued OAuth access tokens.
+- **Rotating GitHub / Cloudflare credentials**: replace `GITHUB_APP_PRIVATE_KEY` or `CF_API_TOKEN` via `npx cf workers secrets update GITHUB_APP_PRIVATE_KEY --type secret_text` or `npx cf workers secrets update CF_API_TOKEN --type secret_text`; installation tokens minted by the Worker are short-lived and never persisted on the runner host.
 - **Safe shutdown**: stop the runner with `SIGINT` (`Ctrl+C`) or `SIGTERM` (e.g., `kill -TERM <pid>` or `systemctl stop`). Each launched command runs in its own process group tracked by generation; if a command leader exits while same-group descendants remain alive, an active reaper retires the group as soon as no live member remains (`ESRCH`, or confirmed zombie-only `/proc` membership across fresh complete enumerations on Linux containers where PID 1 does not immediately reap orphans, failing safe when `/proc` observations are incomplete). During shutdown, the runner rejects new requests with `503`, sends `SIGTERM` to each surviving tracked process group, escalates to `SIGKILL` after a 2-second grace period if any member remains alive, awaits termination up to a 5-second hard deadline (keeping the event loop alive until drain finishes), and closes the HTTP server. Portable POSIX process-group signaling does not track processes that deliberately create a new session (`setsid`) or protect against an OS PID wrap occurring within a nominal 25 ms reaper interval after leader exit; use a dedicated container or VM when OS-level process supervision (such as cgroups) is required. Stop the tunnel or reverse proxy as well when taking the runner offline.
 
 ## Environment configuration
@@ -188,10 +201,12 @@ The local/self-hosted runner (`runner/server.mjs`) is a **privileged, trusted si
 }
 ```
 
-Minify to a single line when pasting into `npx cf workers secrets update` or `.dev.vars`:
+Minify to a single line for `.dev.vars`, or pipe directly into `cf workers secrets update`:
 
 ```sh
 jq -c . workspaces.local.json
+# Upload directly as a Worker secret:
+jq -c . workspaces.local.json | npx cf workers secrets update WORKSPACES_JSON --type secret_text
 ```
 
 ### Local development
@@ -216,7 +231,7 @@ For end-to-end local testing without InstaBox, run `npm run runner` in a dedicat
 ## Adding a workspace
 
 1. Install your GitHub App on the new repository.
-2. Add the new `<workspace-id>` entry to `WORKSPACES_JSON` and run `npx cf workers secrets update`.
+2. Add the new `<workspace-id>` entry to `WORKSPACES_JSON` and update the secret with `npx cf workers secrets update WORKSPACES_JSON --type secret_text` (or pipe `jq -c . workspaces.local.json` into it).
 3. If using host mode, append `<workspace-id>.example.com` to `WORKBENCH_DOMAINS` and run `npm run deploy`.
 4. Add the new connector URL in your MCP client and run `init_workspace`.
 
