@@ -60,20 +60,33 @@ export async function verifyBlob(env, blob, expectedType, nowSeconds = Math.floo
   return payload;
 }
 
-export async function verifyPassword(env, password) {
-  const stored = env.MCP_OAUTH_PASSWORD_HASH || "";
-  const parts = stored.split(":");
-  if (parts.length !== 4 || parts[0] !== "pbkdf2_sha256") return false;
+export function parsePasswordHash(stored) {
+  if (typeof stored !== "string") return null;
+  const parts = stored.trim().split(":");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2_sha256") return null;
   const iterations = Number(parts[1]);
-  if (!Number.isInteger(iterations) || iterations < 1) return false;
+  if (!Number.isInteger(iterations) || iterations < 1) return null;
   // Workers free-plan CPU budget: 600k iterations blows it (error 1101 on
   // approve). Hashes for this Worker must use <=50000 iterations (10000 rec.).
-  if (iterations > 50000) throw new Error("MCP_OAUTH_PASSWORD_HASH iterations too high for Worker CPU; regenerate with 10000");
+  if (iterations > 50000) {
+    throw new Error("MCP_OAUTH_PASSWORD_HASH iterations too high for Worker CPU; regenerate with 10000");
+  }
+  if (!parts[2] || !parts[3]) return null;
   let salt, expected;
   try {
     salt = Uint8Array.from(atob(parts[2]), (c) => c.charCodeAt(0));
     expected = Uint8Array.from(atob(parts[3]), (c) => c.charCodeAt(0));
-  } catch { return false; }
+  } catch {
+    return null;
+  }
+  if (salt.length === 0 || expected.length === 0) return null;
+  return { iterations, salt, expected };
+}
+
+export async function verifyPassword(env, password) {
+  const parsed = parsePasswordHash(env.MCP_OAUTH_PASSWORD_HASH || "");
+  if (!parsed) return false;
+  const { iterations, salt, expected } = parsed;
   const keyMaterial = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
   const bits = await crypto.subtle.deriveBits(
     { name: "PBKDF2", hash: "SHA-256", salt, iterations },

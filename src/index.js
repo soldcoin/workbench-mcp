@@ -7,8 +7,7 @@
 // names the workspace, so a call cannot land in the wrong project.
 //
 //   client --OAuth 2.1--> this Worker (streamable HTTP JSON-RPC)
-//     --X-API-Key--> InstaBox machine (one machine, one clone per
-//                    workspace, git worktrees inside/beside each clone)
+//     --X-API-Key / Bearer--> InstaBox machine or self-hosted runner
 //     --GitHub App JWT--> installation token (your GitHub App,
 //                    installed on each workspace repo)
 //
@@ -25,6 +24,7 @@ import {
   handleToken,
   verifyAccessToken,
 } from "./oauth.js";
+import { isRuntimeReady, validateRuntimeConfig } from "./config.js";
 import { toolsForWorkspace, callTool } from "./tools.js";
 import { ICON_PNG_BASE64, ICON_DATA_URI } from "./icon.js";
 import {
@@ -42,6 +42,10 @@ function json(data, status = 200, extraHeaders = {}) {
   });
 }
 
+function serviceUnavailableResponse() {
+  return json({ error: "service_unavailable" }, 503, { "Cache-Control": "no-store" });
+}
+
 function rpcResult(id, result, extraHeaders = {}) {
   return json({ jsonrpc: "2.0", id, result }, 200, extraHeaders);
 }
@@ -55,6 +59,14 @@ async function handleMcp(request, env, deps, route) {
     return new Response("Method Not Allowed", { status: 405, headers: { Allow: "POST" } });
   }
   if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+
+  if (!(await isRuntimeReady(env))) {
+    return json(
+      { jsonrpc: "2.0", id: null, error: { code: -32000, message: "service unavailable" } },
+      503,
+      { "Cache-Control": "no-store" },
+    );
+  }
 
   const ws = route.workspace;
   const auth = await verifyAccessToken(request, env).catch(() => null);
@@ -150,6 +162,11 @@ export async function handleRequest(request, env = {}, deps = {}) {
   const url = effectiveRequestUrl(request);
   const origin = url.origin;
   try {
+    if (url.pathname === "/readyz") {
+      const { ready } = await validateRuntimeConfig(env);
+      return json({ ready }, ready ? 200 : 503, { "Cache-Control": "no-store" });
+    }
+
     getWorkspaces(env);
     resolveMainHost(env, url);
     switch (url.pathname) {
@@ -174,13 +191,17 @@ export async function handleRequest(request, env = {}, deps = {}) {
         return json(authorizationServerMetadata(origin));
       case "/oauth/register":
         if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+        if (!(await isRuntimeReady(env))) return serviceUnavailableResponse();
         return await handleRegister(request, env);
       case "/oauth/authorize":
+        if (!(await isRuntimeReady(env))) return serviceUnavailableResponse();
         return await handleAuthorize(request, env, origin);
       case "/oauth/approve":
+        if (!(await isRuntimeReady(env))) return serviceUnavailableResponse();
         return await (request.method === "POST" ? handleApproveSubmit(request, env) : handleApprovePage(request, env));
       case "/oauth/token":
         if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+        if (!(await isRuntimeReady(env))) return serviceUnavailableResponse();
         return await handleToken(request, env);
       default:
         break;

@@ -3,9 +3,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { generateKeyPairSync } from "node:crypto";
 import { handleRequest } from "../src/index.js";
 import { signBlob } from "../src/oauth.js";
 import { createRunnerServer } from "../runner/server.mjs";
+
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const TEST_PEM = privateKey.export({ type: "pkcs1", format: "pem" });
+const TEST_PASSWORD_HASH =
+  "pbkdf2_sha256:10000:AAAAAAAAAAAAAAAAAAAAAA==:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 const CANARY_A = "canary-alpha-7x9";
 const CANARY_B = "canary-beta-4k2";
@@ -34,7 +40,13 @@ const CANARY_WORKSPACES = {
 };
 
 const CANARY_ENV = {
+  WORKSPACE_DIR: `/data/home/workspaces/${CANARY_A}`,
+  GITHUB_APP_ID: "123456",
+  GITHUB_APP_PRIVATE_KEY: TEST_PEM,
   OAUTH_SIGNING_KEY: "test-signing-key-placeholder",
+  MCP_OAUTH_PASSWORD_HASH: TEST_PASSWORD_HASH,
+  INSTABOX_API_KEY: "ibk_test_placeholder",
+  INSTABOX_MACHINE_ID: "m_test",
   MAIN_HOST: "hub.example.test",
   WORKSPACES_JSON: JSON.stringify(CANARY_WORKSPACES),
 };
@@ -57,11 +69,17 @@ function assertNoLeaks(dump, forbidden, label) {
 }
 
 test("unauthenticated endpoints never leak workspace canaries, private paths, or config fragments", async () => {
-  // 1. Public /healthz (main host and unknown host)
+  // 1. Public /healthz and /readyz (main host and unknown host)
   for (const url of ["https://hub.example.test/healthz", `https://${CANARY_A}.example.test/healthz`]) {
     const dump = await dumpResponse(await handleRequest(new Request(url), CANARY_ENV));
     assert.equal(dump.status, 200);
     assert.deepEqual(JSON.parse(dump.text), { ok: true });
+    assertNoLeaks(dump, FORBIDDEN_ALL, `GET ${url}`);
+  }
+  for (const url of ["https://hub.example.test/readyz", `https://${CANARY_A}.example.test/readyz`]) {
+    const dump = await dumpResponse(await handleRequest(new Request(url), CANARY_ENV));
+    assert.equal(dump.status, 200);
+    assert.deepEqual(JSON.parse(dump.text), { ready: true });
     assertNoLeaks(dump, FORBIDDEN_ALL, `GET ${url}`);
   }
 
@@ -79,7 +97,7 @@ test("unauthenticated endpoints never leak workspace canaries, private paths, or
     assertNoLeaks(dump, FORBIDDEN_ALL, `404 ${req.url}`);
   }
 
-  // 3. Malformed WORKSPACES_JSON and MAIN_HOST fail closed with generic 500 (no canary/config echo)
+  // 3. Malformed WORKSPACES_JSON and MAIN_HOST fail closed with generic 500 on /healthz and 503 on /readyz
   const badEnvs = [
     {
       OAUTH_SIGNING_KEY: "k",
@@ -100,6 +118,11 @@ test("unauthenticated endpoints never leak workspace canaries, private paths, or
     assert.equal(dump.status, 500);
     assert.deepEqual(JSON.parse(dump.text), { error: "server_error" });
     assertNoLeaks(dump, FORBIDDEN_ALL, "malformed config 500");
+
+    const readyDump = await dumpResponse(await handleRequest(new Request("https://hub.example.test/readyz"), env));
+    assert.equal(readyDump.status, 503);
+    assert.deepEqual(JSON.parse(readyDump.text), { ready: false });
+    assertNoLeaks(readyDump, FORBIDDEN_ALL, "malformed config /readyz");
   }
 
   // 4. Unauthorized requests to known workspaces return 401 with required WWW-Authenticate
@@ -205,7 +228,7 @@ test("local runner /healthz returns minimal liveness without leaking root path",
   }
 });
 
-test("async OAuth route rejections return generic 500 when signing config is missing", async () => {
+test("OAuth routes return generic 503 without leaking diagnostics when signing config is missing", async () => {
   const noKeyEnv = {
     MAIN_HOST: "hub.example.test",
     WORKSPACES_JSON: JSON.stringify(CANARY_WORKSPACES),
@@ -220,8 +243,8 @@ test("async OAuth route rejections return generic 500 when signing config is mis
       noKeyEnv,
     ),
   );
-  assert.equal(registerRes.status, 500);
-  assert.deepEqual(JSON.parse(registerRes.text), { error: "server_error" });
+  assert.equal(registerRes.status, 503);
+  assert.deepEqual(JSON.parse(registerRes.text), { error: "service_unavailable" });
   assertNoLeaks(registerRes, [...FORBIDDEN_ALL, "OAUTH_SIGNING_KEY"], "missing signing key /oauth/register");
 
   const authorizeRes = await dumpResponse(
@@ -230,8 +253,8 @@ test("async OAuth route rejections return generic 500 when signing config is mis
       noKeyEnv,
     ),
   );
-  assert.equal(authorizeRes.status, 500);
-  assert.deepEqual(JSON.parse(authorizeRes.text), { error: "server_error" });
+  assert.equal(authorizeRes.status, 503);
+  assert.deepEqual(JSON.parse(authorizeRes.text), { error: "service_unavailable" });
   assertNoLeaks(authorizeRes, [...FORBIDDEN_ALL, "OAUTH_SIGNING_KEY"], "missing signing key /oauth/authorize");
 });
 

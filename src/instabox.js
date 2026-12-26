@@ -8,9 +8,9 @@
 // Auth: X-API-Key header. An idle-paused machine auto-wakes on lease/exec/
 // file access (up to ~45s); a manually paused/stopped one does not.
 
-import { randomToken } from "./util.js";
+import { normalizeHttpBaseUrl, randomToken } from "./util.js";
 
-const DEFAULT_BASE = "https://api.instabox.sh";
+export const DEFAULT_INSTABOX_API_BASE = "https://api.instabox.sh";
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -18,20 +18,26 @@ function sleep(ms) {
 
 export class InstaBoxClient {
   constructor(env, deps = {}) {
-    this.apiKey = env.INSTABOX_API_KEY;
+    this.apiKey = env?.INSTABOX_API_KEY;
     // No built-in defaults: the machine ID and default workspace directory
     // are operator-specific and must come from the environment (or deps in
     // tests). Requests fail with a clear error when they are unset.
-    this.machineId = deps.machineId || env.INSTABOX_MACHINE_ID;
-    this.workspaceDir = deps.workspaceDir || env.WORKSPACE_DIR;
-    this.base = (env.INSTABOX_API_BASE || DEFAULT_BASE).replace(/\/+$/, "");
+    this.machineId = deps.machineId || env?.INSTABOX_MACHINE_ID;
+    this.workspaceDir = deps.workspaceDir || env?.WORKSPACE_DIR;
+    this.rawBase = env?.INSTABOX_API_BASE;
     this.fetchImpl = deps.fetchImpl || fetch.bind(globalThis);
     this.sleepImpl = deps.sleepImpl || sleep;
     this.maxRetries = deps.maxRetries ?? 4;
   }
 
+  resolveBase() {
+    return normalizeHttpBaseUrl(this.rawBase, "INSTABOX_API_BASE", {
+      defaultUrl: DEFAULT_INSTABOX_API_BASE,
+    });
+  }
+
   machinePath(suffix) {
-    return `${this.base}/v1/machines/${encodeURIComponent(this.machineId)}${suffix}`;
+    return `${this.resolveBase()}/v1/machines/${encodeURIComponent(this.machineId)}${suffix}`;
   }
 
   // One API call with bounded retry on 409/429/503. Exec is not
