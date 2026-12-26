@@ -2,6 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PY_BUNDLE_HELPERS, PY_HEALTH_CHECK_HELPERS } from "../src/bundle-helpers.js";
 import {
   PY_BUNDLE_HELPERS as REEXPORT_BUNDLE,
@@ -18,6 +21,39 @@ function runPy(lines, env = {}) {
   });
   assert.equal(r.status, 0, `python3 failed:\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
   return r.stdout;
+}
+
+function extractHeredocPython(cmd) {
+  const match = cmd.match(/python3 - <<'PYEOF'\n([\s\S]*)\nPYEOF$/);
+  assert.ok(match, "expected python3 PYEOF heredoc in generated command");
+  return match[1];
+}
+
+function makeSyntheticToolFixture(extraEnv = {}) {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const env = {
+    INSTABOX_API_KEY: "ibk_test",
+    INSTABOX_MACHINE_ID: "m_test",
+    GITHUB_APP_ID: "1",
+    GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
+    GITHUB_INSTALLATION_ID: "999",
+    ...extraEnv,
+  };
+  const calls = [];
+  const client = {
+    workspaceDir: "",
+    withLease: async (_ttl, fn) => fn(),
+    exec: async (req) => {
+      calls.push(req);
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
+  };
+  const fetchImpl = async () =>
+    new Response(
+      JSON.stringify({ token: "ghs_test", expires_at: new Date(Date.now() + 3600e3).toISOString() }),
+      { status: 201, headers: { "Content-Type": "application/json" } },
+    );
+  return { env, calls, client, fetchImpl };
 }
 
 test("bundle helpers are exported from src/bundle-helpers.js and re-exported from src/tools.js", () => {
@@ -232,4 +268,294 @@ test("health_check is strictly read-only and task_context falls back to submitte
   assert.equal(tcRes.isError, false);
   assert.match(cmds[0], /submitted_at/);
   _resetTokenCacheForTests();
+});
+
+test("complete generated Python scripts compile cleanly without syntax errors or warnings", async () => {
+  const cases = [
+    ["health_check", { days: 14 }],
+    ["start_task", { issue_number: 1, branch: "feat/compile-check" }],
+    ["task_context", { pr_number: 1, issue_number: 1 }],
+    ["finish_task", { issue_number: 1, pr_title: "test pr", pr_body: "[test/model · abc1234]\nRefs #1" }],
+  ];
+
+  for (const [toolName, args] of cases) {
+    _resetTokenCacheForTests();
+    const { env, calls, client, fetchImpl } = makeSyntheticToolFixture();
+    const res = await callTool(toolName, args, env, { client, fetchImpl });
+    assert.equal(res.isError, false, `${toolName} should succeed against mock executor`);
+    const script = extractHeredocPython(calls[0].cmd);
+    const compiled = spawnSync(
+      "python3",
+      ["-W", "error::SyntaxWarning", "-c", 'import sys; compile(sys.stdin.read(), sys.argv[1], "exec")', toolName],
+      { input: script, encoding: "utf8" },
+    );
+    assert.equal(
+      compiled.status,
+      0,
+      `${toolName} generated invalid Python:\nstdout:\n${compiled.stdout}\nstderr:\n${compiled.stderr}`,
+    );
+  }
+  _resetTokenCacheForTests();
+});
+
+test("generated health_check script runs end-to-end against isolated deterministic fixtures", async () => {
+  _resetTokenCacheForTests();
+  const workspacesJson = JSON.stringify({
+    "project-a": {
+      repoOwner: "example-owner",
+      repoName: "project-a",
+      baseBranch: "master",
+      gitUserName: "example-user",
+      gitUserEmail: "dev@example.com",
+      profile: { governance: "full" },
+    },
+  });
+  const { env, calls, client, fetchImpl } = makeSyntheticToolFixture({
+    WORKSPACES_JSON: workspacesJson,
+  });
+
+  const res = await callTool("health_check", { days: 14 }, env, { client, fetchImpl });
+  assert.equal(res.isError, false);
+  const { cmd, envs } = calls[0];
+  assert.doesNotMatch(cmd, /\bgh\s+(issue|pr)\s+(edit|close|reopen|merge|comment|create)\b/);
+  assert.doesNotMatch(cmd, /\b-X\s+(POST|PATCH|PUT|DELETE)\b/);
+  assert.doesNotMatch(cmd, /\bgh\s+api\b[^\n'"]*(?:\s-(?:X|f|F)\b|--(?:method|field|raw-field|input)\b)/);
+  const script = extractHeredocPython(cmd);
+
+  const tmp = mkdtempSync(join(tmpdir(), "wb-hc-fixture-"));
+  try {
+    const repoDir = join(tmp, "repo");
+    const binDir = join(tmp, "bin");
+    const homeDir = join(tmp, "home");
+    const eventLogPath = join(tmp, "events.jsonl");
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(homeDir, { recursive: true });
+
+    // Minimal isolated environment so caller Git variables (e.g. GIT_INDEX_FILE
+    // or GIT_DIR exported by a pre-commit hook) and user/system Git configs
+    // cannot leak into the fixture repository or the Python subprocesses.
+    const minimalEnv = {
+      PATH: `${binDir}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
+      HOME: homeDir,
+      XDG_CONFIG_HOME: join(homeDir, ".config"),
+      TMPDIR: tmp,
+      PYTHONUTF8: "1",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_TERMINAL_PROMPT: "0",
+    };
+
+    const git = (gitArgs) => {
+      const r = spawnSync("git", gitArgs, {
+        cwd: repoDir,
+        encoding: "utf8",
+        env: minimalEnv,
+      });
+      assert.equal(r.status, 0, `git ${gitArgs.join(" ")} failed:\n${r.stderr}`);
+    };
+    git(["init", "-b", "feat/health-check-fixture"]);
+    writeFileSync(join(repoDir, "src", "app.js"), "export const v = 1;\n");
+    git(["add", "src/app.js"]);
+    git(["-c", "user.name=Fixture User", "-c", "user.email=fixture@example.com", "commit", "--no-gpg-sign", "-m", "init"]);
+    writeFileSync(join(repoDir, "src", "app.js"), "export const v = 2;\n");
+    git(["add", "src/app.js"]);
+    git(["-c", "user.name=Fixture User", "-c", "user.email=fixture@example.com", "commit", "--no-gpg-sign", "-m", "update"]);
+
+    writeFileSync(
+      eventLogPath,
+      [
+        JSON.stringify({ ts: "2026-12-25T10:00:00Z", tool: "task_context", ok: true, ms: 120 }),
+        JSON.stringify({ ts: "2026-12-25T10:05:00Z", tool: "exec", ok: false, ms: 45 }),
+      ].join("\n") + "\n",
+    );
+
+    const recentTs = new Date(Date.now() - 24 * 3600 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const exampleOrigin = "https://example.com";
+    const fixtures = {
+      prs: [
+        {
+          number: 21,
+          title: "Open feature PR",
+          state: "OPEN",
+          createdAt: recentTs,
+          updatedAt: recentTs,
+          mergedAt: null,
+          headRefName: "feat/open-pr",
+          body: "WIP PR",
+          url: `${exampleOrigin}/example-owner/project-a/pull/21`,
+        },
+        {
+          number: 10,
+          title: "Merged webhook PR",
+          state: "MERGED",
+          createdAt: recentTs,
+          updatedAt: recentTs,
+          mergedAt: recentTs,
+          headRefName: "feat/webhook",
+          body: "Refs #20",
+          url: `${exampleOrigin}/example-owner/project-a/pull/10`,
+        },
+      ],
+      openIssues: [
+        {
+          number: 20,
+          title: "Rotate webhook signing key",
+          state: "OPEN",
+          labels: [{ name: "s:doing" }],
+          createdAt: recentTs,
+          updatedAt: recentTs,
+          body: [
+            "Track webhook key rotation.",
+            "",
+            "## Current relay r2",
+            "holder: dev",
+            "### Cross-issue todo",
+            "- [ ] [transfer #20] rotate webhook signing key on staging (PR #10)",
+          ].join("\n"),
+        },
+        {
+          number: 30,
+          title: "Downstream smoke check",
+          state: "OPEN",
+          labels: [{ name: "s:blocked" }],
+          createdAt: recentTs,
+          updatedAt: recentTs,
+          body: "## Upstream dependencies\n- Blocked by #15 live verification",
+        },
+      ],
+      closedIssues: [
+        {
+          number: 15,
+          title: "Upstream live release",
+          state: "CLOSED",
+          labels: [{ name: "s:review" }],
+          body: "Upstream release deployed.",
+        },
+      ],
+      issueViews: {
+        "15": {
+          number: 15,
+          title: "Upstream live release",
+          state: "CLOSED",
+          labels: [{ name: "s:review" }],
+          body: "Upstream release deployed.",
+        },
+      },
+      api: {
+        "repos/example-owner/project-a/pulls/21/reviews?per_page=100": [
+          { submitted_at: recentTs, html_url: `${exampleOrigin}/pr/21#r1`, body: "Looks good" },
+        ],
+        "repos/example-owner/project-a/issues/21/comments?per_page=100": [
+          { created_at: recentTs, html_url: `${exampleOrigin}/pr/21#c1`, body: "Rebased" },
+        ],
+        "repos/example-owner/project-a/pulls/10/reviews?per_page=100": [
+          {
+            submitted_at: recentTs,
+            html_url: `${exampleOrigin}/pr/10#r1`,
+            body: "[transfer #20] rotate webhook signing key on staging",
+          },
+        ],
+        "repos/example-owner/project-a/issues/10/comments?per_page=100": [],
+        "repos/example-owner/project-a/issues/15/comments?per_page=100": [
+          { created_at: recentTs, body: "Live verification passed on staging commit abc1234" },
+        ],
+      },
+    };
+    const fixturePath = join(tmp, "gh-fixtures.json");
+    writeFileSync(fixturePath, JSON.stringify(fixtures));
+
+    const fakeGh = [
+      "#!/usr/bin/env python3",
+      "import json, os, sys",
+      "args = sys.argv[1:]",
+      "with open(os.environ['FAKE_GH_LOG'], 'a', encoding='utf-8') as f:",
+      "    f.write(json.dumps(args) + '\\n')",
+      "if any(a in ('edit', 'close', 'reopen', 'merge', 'comment', 'create', 'delete') for a in args):",
+      "    sys.stderr.write('unexpected mutating gh call: ' + ' '.join(args) + '\\n')",
+      "    sys.exit(2)",
+      "if any(a in ('-X', '--method', '-f', '-F', '--field', '--raw-field', '--input') or a.startswith(('-X=', '--method=', '-f=', '-F=', '--field=', '--raw-field=', '--input=')) for a in args):",
+      "    sys.stderr.write('unexpected gh write/method flag: ' + ' '.join(args) + '\\n')",
+      "    sys.exit(2)",
+      "with open(os.environ['FAKE_GH_FIXTURES'], 'r', encoding='utf-8') as f:",
+      "    fx = json.load(f)",
+      "if args[:2] == ['pr', 'list']:",
+      "    print(json.dumps(fx['prs']))",
+      "elif args[:2] == ['issue', 'list'] and 'open' in args:",
+      "    print(json.dumps(fx['openIssues']))",
+      "elif args[:2] == ['issue', 'list'] and 'closed' in args:",
+      "    print(json.dumps(fx['closedIssues']))",
+      "elif args[:2] == ['issue', 'view'] and len(args) >= 3 and args[2] in fx['issueViews']:",
+      "    print(json.dumps(fx['issueViews'][args[2]]))",
+      "elif args[:1] == ['api'] and len(args) == 2 and args[1] in fx['api']:",
+      "    print(json.dumps(fx['api'][args[1]]))",
+      "else:",
+      "    sys.stderr.write('unmocked gh call: ' + ' '.join(args) + '\\n')",
+      "    sys.exit(3)",
+    ].join("\n") + "\n";
+    const fakeGhPath = join(binDir, "gh");
+    writeFileSync(fakeGhPath, fakeGh);
+    chmodSync(fakeGhPath, 0o755);
+
+    const expectedGhCalls = [
+      ["pr", "list", "--state", "all", "--limit", "30", "--json", "number,title,state,createdAt,updatedAt,mergedAt,headRefName,body,url"],
+      ["api", "repos/example-owner/project-a/pulls/21/reviews?per_page=100"],
+      ["api", "repos/example-owner/project-a/issues/21/comments?per_page=100"],
+      ["issue", "list", "--state", "open", "--limit", "50", "--json", "number,title,state,labels,createdAt,updatedAt,body"],
+      ["api", "repos/example-owner/project-a/pulls/10/reviews?per_page=100"],
+      ["api", "repos/example-owner/project-a/issues/10/comments?per_page=100"],
+      ["issue", "view", "15", "--json", "number,title,state,labels,body"],
+      ["api", "repos/example-owner/project-a/issues/15/comments?per_page=100"],
+      ["issue", "list", "--state", "closed", "--limit", "50", "--json", "number,title,labels"],
+    ];
+
+    const runHealthCheck = (runName, hcEventLog) => {
+      const ghLogPath = join(tmp, `gh-calls-${runName}.jsonl`);
+      const run = spawnSync("python3", ["-"], {
+        input: script,
+        cwd: repoDir,
+        encoding: "utf8",
+        env: {
+          ...minimalEnv,
+          ...envs,
+          HC_EVENT_LOG: hcEventLog,
+          FAKE_GH_FIXTURES: fixturePath,
+          FAKE_GH_LOG: ghLogPath,
+        },
+      });
+      assert.equal(run.status, 0, `health_check script (${runName}) failed:\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
+      assert.equal(run.stderr, "");
+      const ghCalls = readFileSync(ghLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      assert.deepEqual(ghCalls, expectedGhCalls, `unexpected gh call sequence in ${runName} run`);
+      return run.stdout;
+    };
+
+    const report = runHealthCheck("populated", eventLogPath);
+    assert.match(report, /^## bridge\nworkspace branch: feat\/health-check-fixture\n## feat\/health-check-fixture\ntools: /);
+    assert.match(report, /\n\n## PRs \(recent 2\)\n#21 \[OPEN\] Open feature PR .* reviews=1 comments=1\n#10 \[MERGED\] Merged webhook PR /);
+    assert.match(report, /\n\n## open Issues \(2\)\n#20 Rotate webhook signing key labels=s:doing holder=dev updated=.*\n  relay: ## Current relay r2.*\n  cross-issue:\n    ### Cross-issue todo\n    - \[ \] \[transfer #20\] rotate webhook signing key on staging \(PR #10\)/);
+    assert.match(report, new RegExp(`\\n\\n## cross-issue handoff verification \\(merged PRs, last 14d\\)\\n\\[handed off, pending verification\\] PR #10 -> #20 \\| source=${exampleOrigin.replace(/[.*+?^$()|[\]\\]/g, "\\$&")}/pr/10#r1`));
+    assert.match(report, /\n\n## s:blocked downstream dependency lag\n\[dependency met, pending downstream verification\] #30 <- #15 \| #15 live verification/);
+    assert.match(report, /\n\n## label hygiene\nclosed #15: lingering label\(s\) \(s:review\)/);
+    assert.match(report, /\n\n## label distribution\n(?:s:doing=1, s:blocked=1|s:blocked=1, s:doing=1)/);
+    assert.match(report, /\n\n## merged Refs not closed\nPR #10 merged, Refs #20 still open/);
+    assert.match(report, /\n\n## file rework hotspots \(local git, 14d\)\n.*src\/app\.js/);
+    assert.match(report, /\n\n## bridge event log \(last 2 calls\)\nby tool: .*failures: 1 /s);
+
+    // Also verify missing and empty event log paths render cleanly and preserve
+    // the exact read-only gh call sequence.
+    for (const [runName, missingLogPath] of [
+      ["missing-log", join(tmp, "does-not-exist.jsonl")],
+      ["empty-log", ""],
+    ]) {
+      const noLogReport = runHealthCheck(runName, missingLogPath);
+      assert.match(noLogReport, /\n\n## bridge event log\n\(no events yet; logging starts with this deployment\)\n$/);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+    _resetTokenCacheForTests();
+  }
 });
