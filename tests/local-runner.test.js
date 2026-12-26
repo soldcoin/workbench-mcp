@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -415,6 +416,508 @@ test("ProcessGroupRegistry fails safe when Linux /proc is unreadable, unavailabl
     await fs.rm(procRoot, { recursive: true, force: true });
   }
 });
+
+test("ProcessGroupRegistry confirms provisional zombie-only observations with fresh enumeration when membership changes mid-scan", async () => {
+  const pgid = 77100;
+
+  // Scenario 1: direct isGroupAlive() must not return false when scan 1 misses
+  // a newly spawned live member that appears on the confirmation scan.
+  {
+    let scanCount = 0;
+    const fsOps = {
+      readdirSync: () => {
+        scanCount += 1;
+        return scanCount === 1 ? ["1", "77101"] : ["1", "77101", "77102"];
+      },
+      readFileSync: (filePath) => {
+        if (filePath.endsWith("/1/stat")) return "1 (init) S 0 1 1 0 -1\n";
+        if (filePath.endsWith("/77101/stat")) return `77101 (old) Z 1 ${pgid} ${pgid} 0 -1\n`;
+        if (filePath.endsWith("/77102/stat")) return `77102 (new-child) S 1 ${pgid} ${pgid} 0 -1\n`;
+        const err = new Error("ENOENT");
+        err.code = "ENOENT";
+        throw err;
+      },
+    };
+    const registry = new ProcessGroupRegistry({
+      platform: "linux",
+      procDir: "/fake-proc",
+      fsOps,
+      signalFn: (pid, sig) => {
+        if (sig === 0 && pid === -pgid) return;
+        const err = new Error("ESRCH");
+        err.code = "ESRCH";
+        throw err;
+      },
+    });
+
+    assert.equal(registry.isGroupAlive(pgid), true);
+    assert.equal(scanCount, 2);
+  }
+
+  // Scenario 2: registry shutdown must not retire prematurely when the first
+  // scan misses a newly spawned live descendant; it must deliver SIGTERM/SIGKILL
+  // and only retire once two fresh scans confirm unchanged zombie membership.
+  {
+    let scanCount = 0;
+    let killedLiveChild = false;
+    const deliveredSignals = [];
+    const fsOps = {
+      readdirSync: () => {
+        scanCount += 1;
+        // Scan 1 (onLeaderClose) misses newly forked 77102 and only sees zombie 77101.
+        // Scan 2+ see 77102 (live until SIGKILL turns it into zombie Z).
+        return scanCount === 1 ? ["1", "77101"] : ["1", "77101", "77102"];
+      },
+      readFileSync: (filePath) => {
+        if (filePath.endsWith("/1/stat")) return "1 (init) S 0 1 1 0 -1\n";
+        if (filePath.endsWith("/77101/stat")) return `77101 (old) Z 1 ${pgid} ${pgid} 0 -1\n`;
+        if (filePath.endsWith("/77102/stat")) {
+          const state = killedLiveChild ? "Z" : "S";
+          return `77102 (new-child) ${state} 1 ${pgid} ${pgid} 0 -1\n`;
+        }
+        const err = new Error("ENOENT");
+        err.code = "ENOENT";
+        throw err;
+      },
+    };
+
+    const registry = new ProcessGroupRegistry({
+      platform: "linux",
+      procDir: "/fake-proc",
+      fsOps,
+      reapIntervalMs: 5000,
+      pollIntervalMs: 15,
+      signalFn: (pid, sig) => {
+        if (sig === 0) {
+          if (pid === -pgid) return;
+          const err = new Error("ESRCH");
+          err.code = "ESRCH";
+          throw err;
+        }
+        deliveredSignals.push({ pid, sig });
+        if (pid === -pgid && sig === "SIGKILL") {
+          killedLiveChild = true;
+        }
+      },
+    });
+
+    const entry = registry.register({ pid: pgid, exitCode: 0, signalCode: null, kill: () => {} });
+    registry.onLeaderClose(entry);
+    // Scan 1 saw provisional zombie-only; entry must remain tracked.
+    assert.equal(entry.retired, false);
+    assert.equal(registry.activeCount, 1);
+
+    const outcome = await registry.shutdown({ graceMs: 80, hardTimeoutMs: 1500 });
+    assert.equal(outcome.exitedCleanly, true);
+    assert.equal(outcome.escalated, true);
+    assert.equal(entry.retired, true);
+    assert.equal(registry.activeCount, 0);
+    assert.deepEqual(deliveredSignals, [
+      { pid: -pgid, sig: "SIGTERM" },
+      { pid: -pgid, sig: "SIGKILL" },
+    ]);
+  }
+
+  // Scenario 3: changing zombie membership between consecutive scans remains
+  // provisional until a fresh scan confirms the exact same zombie set.
+  {
+    let scanCount = 0;
+    const fsOps = {
+      readdirSync: () => {
+        scanCount += 1;
+        return scanCount === 1 ? ["1", "77101"] : ["1", "77101", "77103"];
+      },
+      readFileSync: (filePath) => {
+        if (filePath.endsWith("/1/stat")) return "1 (init) S 0 1 1 0 -1\n";
+        if (filePath.endsWith("/77101/stat")) return `77101 (z1) Z 1 ${pgid} ${pgid} 0 -1\n`;
+        if (filePath.endsWith("/77103/stat")) return `77103 (z2) Z 1 ${pgid} ${pgid} 0 -1\n`;
+        const err = new Error("ENOENT");
+        err.code = "ENOENT";
+        throw err;
+      },
+    };
+    const registry = new ProcessGroupRegistry({
+      platform: "linux",
+      procDir: "/fake-proc",
+      fsOps,
+      reapIntervalMs: 5000,
+      signalFn: (pid, sig) => {
+        if (sig === 0 && pid === -pgid) return;
+        const err = new Error("ESRCH");
+        err.code = "ESRCH";
+        throw err;
+      },
+    });
+    const entry = registry.register({ pid: pgid, exitCode: 0, signalCode: null, kill: () => {} });
+    registry.onLeaderClose(entry);
+    assert.equal(entry.retired, false); // scan 1: provisional {77101}
+    registry.reap();
+    assert.equal(entry.retired, false); // scan 2: changed to {77101, 77103}, still provisional
+    registry.reap();
+    assert.equal(entry.retired, true); // scan 3: confirmed stable {77101, 77103}
+    assert.equal(registry.activeCount, 0);
+  }
+});
+
+test("ProcessGroupRegistry preserves tracking on partial stat read or parse failures while allowing disappearing PIDs", async () => {
+  const pgid = 88100;
+
+  // 1. Partial stat read failure (EACCES / EIO): incomplete observation must NOT
+  //    be classified as zombie-only, must preserve tracking, and must deliver
+  //    SIGTERM -> SIGKILL during shutdown instead of reporting a clean exit.
+  for (const errCode of ["EACCES", "EIO"]) {
+    let failRead = true;
+    const deliveredSignals = [];
+    const fsOps = {
+      readdirSync: () => ["1", "88101", "88102"],
+      readFileSync: (filePath) => {
+        if (filePath.endsWith("/1/stat")) return "1 (init) S 0 1 1 0 -1\n";
+        if (filePath.endsWith("/88101/stat")) return `88101 (zombie) Z 1 ${pgid} ${pgid} 0 -1\n`;
+        if (filePath.endsWith("/88102/stat")) {
+          if (failRead) {
+            const err = new Error(errCode);
+            err.code = errCode;
+            throw err;
+          }
+          return `88102 (descendant) Z 1 ${pgid} ${pgid} 0 -1\n`;
+        }
+        const err = new Error("ENOENT");
+        err.code = "ENOENT";
+        throw err;
+      },
+    };
+
+    assert.equal(inspectLinuxProcessGroup(pgid, { procDir: "/fake-proc", fsOps }), "unknown");
+
+    const registry = new ProcessGroupRegistry({
+      platform: "linux",
+      procDir: "/fake-proc",
+      fsOps,
+      reapIntervalMs: 5000,
+      pollIntervalMs: 15,
+      signalFn: (pid, sig) => {
+        if (sig === 0) {
+          if (pid === -pgid) return;
+          const err = new Error("ESRCH");
+          err.code = "ESRCH";
+          throw err;
+        }
+        deliveredSignals.push({ pid, sig });
+      },
+    });
+
+    const entry = registry.register({ pid: pgid, exitCode: 0, signalCode: null, kill: () => {} });
+    registry.onLeaderClose(entry);
+    assert.equal(entry.retired, false);
+    assert.equal(registry.isGroupAlive(pgid), true);
+
+    // While the stat read remains unreadable and kill(0) succeeds, shutdown must
+    // deliver both SIGTERM and SIGKILL and report exitedCleanly: false.
+    const inconclusive = await registry.shutdown({ graceMs: 60, hardTimeoutMs: 250 });
+    assert.equal(inconclusive.exitedCleanly, false);
+    assert.equal(inconclusive.escalated, true);
+    assert.equal(entry.retired, false);
+    assert.deepEqual(deliveredSignals, [
+      { pid: -pgid, sig: "SIGTERM" },
+      { pid: -pgid, sig: "SIGKILL" },
+    ]);
+
+    // Once the stat failure clears and only zombies remain, a subsequent shutdown drains cleanly.
+    failRead = false;
+    const drained = await registry.shutdown({ graceMs: 80, hardTimeoutMs: 500 });
+    assert.equal(drained.exitedCleanly, true);
+    assert.equal(drained.escalated, false);
+    assert.equal(entry.retired, true);
+    assert.equal(registry.activeCount, 0);
+  }
+
+  // 2. Partial stat parse failure (malformed / empty / PID-mismatched stat):
+  //    inconclusive observation must preserve tracking and deliver signals.
+  for (const badStat of ["corrupted stat line", "", `99999 (wrong-pid) Z 1 ${pgid} ${pgid} 0 -1\n`]) {
+    let malformed = true;
+    const deliveredSignals = [];
+    const fsOps = {
+      readdirSync: () => ["1", "88101", "88102"],
+      readFileSync: (filePath) => {
+        if (filePath.endsWith("/1/stat")) return "1 (init) S 0 1 1 0 -1\n";
+        if (filePath.endsWith("/88101/stat")) return `88101 (zombie) Z 1 ${pgid} ${pgid} 0 -1\n`;
+        if (filePath.endsWith("/88102/stat")) {
+          return malformed ? badStat : `88102 (descendant) Z 1 ${pgid} ${pgid} 0 -1\n`;
+        }
+        const err = new Error("ENOENT");
+        err.code = "ENOENT";
+        throw err;
+      },
+    };
+
+    assert.equal(inspectLinuxProcessGroup(pgid, { procDir: "/fake-proc", fsOps }), "unknown");
+
+    const registry = new ProcessGroupRegistry({
+      platform: "linux",
+      procDir: "/fake-proc",
+      fsOps,
+      reapIntervalMs: 5000,
+      pollIntervalMs: 15,
+      signalFn: (pid, sig) => {
+        if (sig === 0) {
+          if (pid === -pgid) return;
+          const err = new Error("ESRCH");
+          err.code = "ESRCH";
+          throw err;
+        }
+        deliveredSignals.push({ pid, sig });
+        if (pid === -pgid && sig === "SIGKILL") {
+          malformed = false;
+        }
+      },
+    });
+
+    const entry = registry.register({ pid: pgid, exitCode: 0, signalCode: null, kill: () => {} });
+    registry.onLeaderClose(entry);
+    assert.equal(entry.retired, false);
+    assert.equal(registry.isGroupAlive(pgid), true);
+
+    const outcome = await registry.shutdown({ graceMs: 60, hardTimeoutMs: 1000 });
+    assert.equal(outcome.exitedCleanly, true);
+    assert.equal(outcome.escalated, true);
+    assert.equal(entry.retired, true);
+    assert.deepEqual(deliveredSignals, [
+      { pid: -pgid, sig: "SIGTERM" },
+      { pid: -pgid, sig: "SIGKILL" },
+    ]);
+  }
+
+  // 3. Disappearing PIDs (ENOENT / ESRCH) are distinct from incomplete observations
+  //    and do not block zombie-only retirement once confirmed by fresh enumeration.
+  {
+    const deliveredSignals = [];
+    const fsOps = {
+      readdirSync: () => ["1", "88101", "88998", "88999"],
+      readFileSync: (filePath) => {
+        if (filePath.endsWith("/1/stat")) return "1 (init) S 0 1 1 0 -1\n";
+        if (filePath.endsWith("/88101/stat")) return `88101 (zombie) Z 1 ${pgid} ${pgid} 0 -1\n`;
+        if (filePath.endsWith("/88998/stat")) {
+          const err = new Error("ENOENT");
+          err.code = "ENOENT";
+          throw err;
+        }
+        if (filePath.endsWith("/88999/stat")) {
+          const err = new Error("ESRCH");
+          err.code = "ESRCH";
+          throw err;
+        }
+        const err = new Error("ENOENT");
+        err.code = "ENOENT";
+        throw err;
+      },
+    };
+
+    assert.equal(inspectLinuxProcessGroup(pgid, { procDir: "/fake-proc", fsOps }), "zombie-only");
+
+    const registry = new ProcessGroupRegistry({
+      platform: "linux",
+      procDir: "/fake-proc",
+      fsOps,
+      reapIntervalMs: 5000,
+      pollIntervalMs: 15,
+      signalFn: (pid, sig) => {
+        if (sig === 0) {
+          if (pid === -pgid) return;
+          const err = new Error("ESRCH");
+          err.code = "ESRCH";
+          throw err;
+        }
+        deliveredSignals.push({ pid, sig });
+      },
+    });
+
+    const entry = registry.register({ pid: pgid, exitCode: 0, signalCode: null, kill: () => {} });
+    registry.onLeaderClose(entry);
+    assert.equal(entry.retired, false); // provisional on scan 1
+    const outcome = await registry.shutdown({ graceMs: 80, hardTimeoutMs: 500 });
+    assert.equal(outcome.exitedCleanly, true);
+    assert.equal(outcome.escalated, false);
+    assert.equal(entry.retired, true);
+    assert.deepEqual(deliveredSignals, []);
+  }
+});
+
+test("ProcessGroupRegistry shares a single Linux /proc scan across groups per polling cycle", () => {
+  const pgidLive = 91100;
+  const pgidZombieA = 91200;
+  const pgidZombieB = 91300;
+  let readdirCalls = 0;
+
+  const fsOps = {
+    readdirSync: () => {
+      readdirCalls += 1;
+      return ["1", "91101", "91201", "91301"];
+    },
+    readFileSync: (filePath) => {
+      if (filePath.endsWith("/1/stat")) return "1 (init) S 0 1 1 0 -1\n";
+      if (filePath.endsWith("/91101/stat")) return `91101 (live) S 1 ${pgidLive} ${pgidLive} 0 -1\n`;
+      if (filePath.endsWith("/91201/stat")) return `91201 (zA) Z 1 ${pgidZombieA} ${pgidZombieA} 0 -1\n`;
+      if (filePath.endsWith("/91301/stat")) return `91301 (zB) Z 1 ${pgidZombieB} ${pgidZombieB} 0 -1\n`;
+      const err = new Error("ENOENT");
+      err.code = "ENOENT";
+      throw err;
+    },
+  };
+
+  const registry = new ProcessGroupRegistry({
+    platform: "linux",
+    procDir: "/fake-proc",
+    fsOps,
+    reapIntervalMs: 5000,
+    signalFn: (pid, sig) => {
+      if (sig === 0 && (pid === -pgidLive || pid === -pgidZombieA || pid === -pgidZombieB)) return;
+      const err = new Error("ESRCH");
+      err.code = "ESRCH";
+      throw err;
+    },
+  });
+
+  const eLive = registry.register({ pid: pgidLive, exitCode: 0, signalCode: null, kill: () => {} });
+  const eZA = registry.register({ pid: pgidZombieA, exitCode: 0, signalCode: null, kill: () => {} });
+  const eZB = registry.register({ pid: pgidZombieB, exitCode: 0, signalCode: null, kill: () => {} });
+  eLive.leaderClosed = true;
+  eZA.leaderClosed = true;
+  eZB.leaderClosed = true;
+
+  // Cycle 1: one shared /proc scan marks both zombie-only groups provisional.
+  registry.reap();
+  assert.equal(readdirCalls, 1);
+  assert.equal(eLive.retired, false);
+  assert.equal(eZA.retired, false);
+  assert.equal(eZB.retired, false);
+
+  // Cycle 2: one fresh shared /proc scan confirms and retires both zombie-only groups.
+  registry.reap();
+  assert.equal(readdirCalls, 2);
+  assert.equal(eLive.retired, false);
+  assert.equal(eZA.retired, true);
+  assert.equal(eZB.retired, true);
+  assert.equal(registry.activeCount, 1);
+});
+
+if (process.platform === "linux") {
+  test("ProcessGroupRegistry on real Linux catches a same-group descendant spawned mid-scan and terminates it during shutdown", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-real-linux-race-"));
+    const workerAPidFile = path.join(dir, "worker-a.pid");
+    const triggerFile = path.join(dir, "trigger");
+    const workerBPidFile = path.join(dir, "worker-b.pid");
+    const markerFile = path.join(dir, "survivor.txt");
+
+    // Detached leader spawns workerA (same PGID) and exits immediately.
+    // When triggerFile appears, workerA spawns workerB (same PGID, ignoring SIGTERM)
+    // and exits once workerB is alive.
+    const workerBCode = `
+      const fs = require("node:fs");
+      process.on("SIGTERM", () => {});
+      fs.writeFileSync(${JSON.stringify(workerBPidFile)}, String(process.pid));
+      setTimeout(() => fs.writeFileSync(${JSON.stringify(markerFile)}, "survived"), 2500);
+    `;
+    const workerACode = `
+      const fs = require("node:fs");
+      const { spawn } = require("node:child_process");
+      process.on("SIGTERM", () => {});
+      fs.writeFileSync(${JSON.stringify(workerAPidFile)}, String(process.pid));
+      const iv = setInterval(() => {
+        if (!fs.existsSync(${JSON.stringify(triggerFile)})) return;
+        clearInterval(iv);
+        const b = spawn(process.execPath, ["-e", ${JSON.stringify(workerBCode)}], { stdio: "ignore" });
+        b.unref();
+        const waitB = setInterval(() => {
+          if (fs.existsSync(${JSON.stringify(workerBPidFile)})) {
+            clearInterval(waitB);
+            process.exit(0);
+          }
+        }, 5);
+      }, 5);
+    `;
+    const leaderCode = `
+      const { spawn } = require("node:child_process");
+      const a = spawn(process.execPath, ["-e", ${JSON.stringify(workerACode)}], { stdio: "ignore" });
+      a.unref();
+    `;
+
+    const leader = spawn(process.execPath, ["-e", leaderCode], {
+      detached: true,
+      stdio: "ignore",
+    });
+    const pgid = leader.pid;
+
+    try {
+      await new Promise((resolve) => leader.once("close", resolve));
+      await waitForFile(workerAPidFile);
+      const workerAPid = Number((await fs.readFile(workerAPidFile, "utf8")).trim());
+      const workerAStatBeforeExit = fsSync.readFileSync(`/proc/${workerAPid}/stat`, "utf8");
+      const workerAZombieStat = workerAStatBeforeExit.replace(/\)\s+[A-Za-z]\s+/, ") Z ");
+
+      // Hook real /proc reads so that during scan 1, right after readdirSync("/proc")
+      // has captured workerA (and before workerB exists), workerA spawns real workerB
+      // and exits. If host PID 1 immediately reaps workerA, surface workerA as Z to
+      // reproduce a non-reaping container deterministically on top of real processes.
+      let raceTriggered = false;
+      const hookedFsOps = {
+        readdirSync: (dirPath) => fsSync.readdirSync(dirPath),
+        readFileSync: (filePath, encoding) => {
+          if (!raceTriggered && filePath === `/proc/${workerAPid}/stat`) {
+            raceTriggered = true;
+            fsSync.writeFileSync(triggerFile, "go", "utf8");
+            const deadline = Date.now() + 3000;
+            while (Date.now() < deadline) {
+              if (fsSync.existsSync(workerBPidFile)) {
+                try {
+                  const s = fsSync.readFileSync(filePath, "utf8");
+                  const parsed = parseLinuxProcStat(s);
+                  if (parsed && parsed.state === "Z") return s;
+                } catch {
+                  // Host PID 1 reaped workerA; return captured Z state to mirror non-reaping container.
+                  return workerAZombieStat;
+                }
+              }
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+            }
+          }
+          return fsSync.readFileSync(filePath, encoding);
+        },
+      };
+
+      const registry = new ProcessGroupRegistry({
+        platform: "linux",
+        procDir: "/proc",
+        fsOps: hookedFsOps,
+        reapIntervalMs: 5000,
+        pollIntervalMs: 15,
+      });
+
+      const entry = registry.register(leader);
+      registry.onLeaderClose(entry);
+      assert.equal(raceTriggered, true);
+      // Scan 1 saw only zombie workerA (missed newly spawned real workerB),
+      // so entry must remain provisional and NOT be retired.
+      assert.equal(entry.retired, false);
+      assert.equal(registry.activeCount, 1);
+
+      // Fresh enumeration inside isGroupAlive and shutdown must discover real workerB,
+      // escalate SIGTERM -> SIGKILL, and terminate workerB before it writes markerFile.
+      assert.equal(registry.isGroupAlive(pgid), true);
+
+      const outcome = await registry.shutdown({ graceMs: 120, hardTimeoutMs: 2000 });
+      assert.equal(outcome.exitedCleanly, true);
+      assert.equal(outcome.escalated, true);
+      assert.equal(entry.retired, true);
+
+      await new Promise((r) => setTimeout(r, 400));
+      await assert.rejects(() => fs.access(markerFile));
+    } finally {
+      try { process.kill(-pgid, "SIGKILL"); } catch { /* ignore */ }
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 
 test("local runner server handles healthz, auth, exec, readFile, writeFile, and root confinement", async () => {
   const runner = await startTempRunner("secret-token-xyz", {
