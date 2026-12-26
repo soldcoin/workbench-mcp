@@ -319,19 +319,39 @@ test("generated health_check script runs end-to-end against isolated determinist
   const { cmd, envs } = calls[0];
   assert.doesNotMatch(cmd, /\bgh\s+(issue|pr)\s+(edit|close|reopen|merge|comment|create)\b/);
   assert.doesNotMatch(cmd, /\b-X\s+(POST|PATCH|PUT|DELETE)\b/);
+  assert.doesNotMatch(cmd, /\bgh\s+api\b[^\n'"]*(?:\s-(?:X|f|F)\b|--(?:method|field|raw-field|input)\b)/);
   const script = extractHeredocPython(cmd);
 
   const tmp = mkdtempSync(join(tmpdir(), "wb-hc-fixture-"));
   try {
     const repoDir = join(tmp, "repo");
     const binDir = join(tmp, "bin");
-    const ghLogPath = join(tmp, "gh-calls.jsonl");
+    const homeDir = join(tmp, "home");
     const eventLogPath = join(tmp, "events.jsonl");
     mkdirSync(join(repoDir, "src"), { recursive: true });
     mkdirSync(binDir, { recursive: true });
+    mkdirSync(homeDir, { recursive: true });
+
+    // Minimal isolated environment so caller Git variables (e.g. GIT_INDEX_FILE
+    // or GIT_DIR exported by a pre-commit hook) and user/system Git configs
+    // cannot leak into the fixture repository or the Python subprocesses.
+    const minimalEnv = {
+      PATH: `${binDir}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
+      HOME: homeDir,
+      XDG_CONFIG_HOME: join(homeDir, ".config"),
+      TMPDIR: tmp,
+      PYTHONUTF8: "1",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_TERMINAL_PROMPT: "0",
+    };
 
     const git = (gitArgs) => {
-      const r = spawnSync("git", gitArgs, { cwd: repoDir, encoding: "utf8" });
+      const r = spawnSync("git", gitArgs, {
+        cwd: repoDir,
+        encoding: "utf8",
+        env: minimalEnv,
+      });
       assert.equal(r.status, 0, `git ${gitArgs.join(" ")} failed:\n${r.stderr}`);
     };
     git(["init", "-b", "feat/health-check-fixture"]);
@@ -454,8 +474,8 @@ test("generated health_check script runs end-to-end against isolated determinist
       "if any(a in ('edit', 'close', 'reopen', 'merge', 'comment', 'create', 'delete') for a in args):",
       "    sys.stderr.write('unexpected mutating gh call: ' + ' '.join(args) + '\\n')",
       "    sys.exit(2)",
-      "if '-X' in args or '--method' in args:",
-      "    sys.stderr.write('unexpected gh HTTP method flag: ' + ' '.join(args) + '\\n')",
+      "if any(a in ('-X', '--method', '-f', '-F', '--field', '--raw-field', '--input') or a.startswith(('-X=', '--method=', '-f=', '-F=', '--field=', '--raw-field=', '--input=')) for a in args):",
+      "    sys.stderr.write('unexpected gh write/method flag: ' + ' '.join(args) + '\\n')",
       "    sys.exit(2)",
       "with open(os.environ['FAKE_GH_FIXTURES'], 'r', encoding='utf-8') as f:",
       "    fx = json.load(f)",
@@ -467,7 +487,7 @@ test("generated health_check script runs end-to-end against isolated determinist
       "    print(json.dumps(fx['closedIssues']))",
       "elif args[:2] == ['issue', 'view'] and len(args) >= 3 and args[2] in fx['issueViews']:",
       "    print(json.dumps(fx['issueViews'][args[2]]))",
-      "elif args[:1] == ['api'] and len(args) >= 2 and args[1] in fx['api']:",
+      "elif args[:1] == ['api'] and len(args) == 2 and args[1] in fx['api']:",
       "    print(json.dumps(fx['api'][args[1]]))",
       "else:",
       "    sys.stderr.write('unmocked gh call: ' + ' '.join(args) + '\\n')",
@@ -477,23 +497,43 @@ test("generated health_check script runs end-to-end against isolated determinist
     writeFileSync(fakeGhPath, fakeGh);
     chmodSync(fakeGhPath, 0o755);
 
-    const run = spawnSync("python3", ["-"], {
-      input: script,
-      cwd: repoDir,
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        ...envs,
-        PATH: `${binDir}:${process.env.PATH || ""}`,
-        HC_EVENT_LOG: eventLogPath,
-        FAKE_GH_FIXTURES: fixturePath,
-        FAKE_GH_LOG: ghLogPath,
-      },
-    });
-    assert.equal(run.status, 0, `health_check script failed:\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
-    assert.equal(run.stderr, "");
+    const expectedGhCalls = [
+      ["pr", "list", "--state", "all", "--limit", "30", "--json", "number,title,state,createdAt,updatedAt,mergedAt,headRefName,body,url"],
+      ["api", "repos/example-owner/project-a/pulls/21/reviews?per_page=100"],
+      ["api", "repos/example-owner/project-a/issues/21/comments?per_page=100"],
+      ["issue", "list", "--state", "open", "--limit", "50", "--json", "number,title,state,labels,createdAt,updatedAt,body"],
+      ["api", "repos/example-owner/project-a/pulls/10/reviews?per_page=100"],
+      ["api", "repos/example-owner/project-a/issues/10/comments?per_page=100"],
+      ["issue", "view", "15", "--json", "number,title,state,labels,body"],
+      ["api", "repos/example-owner/project-a/issues/15/comments?per_page=100"],
+      ["issue", "list", "--state", "closed", "--limit", "50", "--json", "number,title,labels"],
+    ];
 
-    const report = run.stdout;
+    const runHealthCheck = (runName, hcEventLog) => {
+      const ghLogPath = join(tmp, `gh-calls-${runName}.jsonl`);
+      const run = spawnSync("python3", ["-"], {
+        input: script,
+        cwd: repoDir,
+        encoding: "utf8",
+        env: {
+          ...minimalEnv,
+          ...envs,
+          HC_EVENT_LOG: hcEventLog,
+          FAKE_GH_FIXTURES: fixturePath,
+          FAKE_GH_LOG: ghLogPath,
+        },
+      });
+      assert.equal(run.status, 0, `health_check script (${runName}) failed:\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
+      assert.equal(run.stderr, "");
+      const ghCalls = readFileSync(ghLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      assert.deepEqual(ghCalls, expectedGhCalls, `unexpected gh call sequence in ${runName} run`);
+      return run.stdout;
+    };
+
+    const report = runHealthCheck("populated", eventLogPath);
     assert.match(report, /^## bridge\nworkspace branch: feat\/health-check-fixture\n## feat\/health-check-fixture\ntools: /);
     assert.match(report, /\n\n## PRs \(recent 2\)\n#21 \[OPEN\] Open feature PR .* reviews=1 comments=1\n#10 \[MERGED\] Merged webhook PR /);
     assert.match(report, /\n\n## open Issues \(2\)\n#20 Rotate webhook signing key labels=s:doing holder=dev updated=.*\n  relay: ## Current relay r2.*\n  cross-issue:\n    ### Cross-issue todo\n    - \[ \] \[transfer #20\] rotate webhook signing key on staging \(PR #10\)/);
@@ -505,37 +545,14 @@ test("generated health_check script runs end-to-end against isolated determinist
     assert.match(report, /\n\n## file rework hotspots \(local git, 14d\)\n.*src\/app\.js/);
     assert.match(report, /\n\n## bridge event log \(last 2 calls\)\nby tool: .*failures: 1 /s);
 
-    const ghCalls = readFileSync(ghLogPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
-    assert.ok(ghCalls.length >= 6, `expected read-only gh calls, got ${ghCalls.length}`);
-    for (const argv of ghCalls) {
-      assert.ok(
-        ["pr", "issue", "api"].includes(argv[0]),
-        `unexpected gh command: ${argv.join(" ")}`,
-      );
-      assert.equal(argv.includes("-X"), false);
-      assert.equal(argv.includes("--method"), false);
-    }
-
-    // Also verify missing or empty event log paths render cleanly with readable formatting.
-    for (const missingLogPath of [join(tmp, "does-not-exist.jsonl"), ""]) {
-      const runNoLog = spawnSync("python3", ["-"], {
-        input: script,
-        cwd: repoDir,
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          ...envs,
-          PATH: `${binDir}:${process.env.PATH || ""}`,
-          HC_EVENT_LOG: missingLogPath,
-          FAKE_GH_FIXTURES: fixturePath,
-          FAKE_GH_LOG: ghLogPath,
-        },
-      });
-      assert.equal(runNoLog.status, 0, runNoLog.stderr);
-      assert.match(runNoLog.stdout, /\n\n## bridge event log\n\(no events yet; logging starts with this deployment\)\n$/);
+    // Also verify missing and empty event log paths render cleanly and preserve
+    // the exact read-only gh call sequence.
+    for (const [runName, missingLogPath] of [
+      ["missing-log", join(tmp, "does-not-exist.jsonl")],
+      ["empty-log", ""],
+    ]) {
+      const noLogReport = runHealthCheck(runName, missingLogPath);
+      assert.match(noLogReport, /\n\n## bridge event log\n\(no events yet; logging starts with this deployment\)\n$/);
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
