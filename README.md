@@ -160,7 +160,7 @@ Or deploy with custom domains (main host plus one subdomain per workspace):
 WORKBENCH_DOMAINS="workbench.example.com,project-a.example.com,project-b.example.com" npm run deploy
 ```
 
-> **Optional one-step CLI deploy with secrets**: if you prefer to upload secrets during the initial deploy from a local, gitignored `.env` or JSON file, run `npx cf deploy --secrets-file path/to/secrets.env` (never commit the secrets file).
+> **Optional one-step CLI deploy with secrets**: if you prefer to upload secrets during the initial deploy from a local, gitignored JSON file (`*.local.json` is already in `.gitignore`) or a file outside the checkout, run `npx cf deploy --secrets-file secrets.local.json` (never commit secrets files).
 
 To disable the `workers.dev` route after custom-domain cutover:
 
@@ -203,7 +203,7 @@ Both `/healthz` (`{"ok":true}`) and `/readyz` (`{"ready":true}` or HTTP `503` `{
 
 | Symptom | Likely cause | What to check / fix |
 | --- | --- | --- |
-| `GET /readyz` returns HTTP `503` `{"ready":false}` | One or more required core secrets or selected-backend secrets are missing or malformed. | Verify all 5 core secrets (`WORKSPACE_DIR`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `OAUTH_SIGNING_KEY`, `MCP_OAUTH_PASSWORD_HASH`) and the secrets for your chosen backend (`INSTABOX_API_KEY` + `INSTABOX_MACHINE_ID`, or `RUNNER_URL` + `RUNNER_TOKEN`). Check that `WORKSPACE_DIR` is a normalized absolute path, `MCP_OAUTH_PASSWORD_HASH` uses `<= 50000` iterations, `GITHUB_APP_PRIVATE_KEY` is a valid PEM, and `RUNNER_URL` starts with `http://` or `https://`. |
+| `GET /readyz` returns HTTP `503` `{"ready":false}` | One or more required core secrets or selected-backend secrets are missing or malformed. | Verify all 5 core secrets (`WORKSPACE_DIR`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `OAUTH_SIGNING_KEY`, `MCP_OAUTH_PASSWORD_HASH`) and the secrets for your chosen backend (`INSTABOX_API_KEY` + `INSTABOX_MACHINE_ID`, or `RUNNER_URL` + `RUNNER_TOKEN`). Check that `WORKSPACE_DIR` is a normalized absolute path, `MCP_OAUTH_PASSWORD_HASH` uses `<= 50000` iterations, `GITHUB_APP_PRIVATE_KEY` is an importable RSA private key PEM (`RSA PRIVATE KEY` or PKCS#8 `PRIVATE KEY`), and `RUNNER_URL` / `INSTABOX_API_BASE` are `http://` or `https://` base URLs without query strings or fragments. |
 | OAuth (`/oauth/register`, `/oauth/authorize`, `/oauth/approve`, `/oauth/token`) or `/mcp/<workspace>` returns HTTP `503` | The Worker is not ready (`GET /readyz` is `503`). Protected operations fail closed even if a client holds a previously issued token. | Complete runtime secret setup and confirm `GET /readyz` returns HTTP `200` `{"ready":true}`. |
 | `POST /mcp/<workspace>` or `/.well-known/oauth-protected-resource/mcp/<workspace>` returns HTTP `404` | The `<workspace>` ID in the URL does not match a key in `WORKSPACES_JSON` (or you called `/mcp` without `/<workspace>` on `*.workers.dev`). | Check the workspace keys in `WORKSPACES_JSON` (lowercase alphanumeric/hyphens) and use `https://<worker>.<subdomain>.workers.dev/mcp/<workspace-id>`. |
 | `GET /healthz` returns HTTP `500` `{"error":"server_error"}` | `WORKSPACES_JSON`, `MAIN_HOST`, or `WORKBENCH_HOME` is syntactically invalid. | Validate `WORKSPACES_JSON` with `jq .`, ensure `MAIN_HOST` is a bare hostname (no `https://` or path), and ensure `WORKBENCH_HOME` is an absolute path without `..`. |

@@ -1,4 +1,4 @@
-// Shared helpers: encoding, truncation, workspace path confinement.
+// Shared helpers: encoding, truncation, URL normalization, workspace path confinement.
 
 export const MAX_OUTPUT_BYTES = 30 * 1024; // ~30KB back to Gemini per tool call
 
@@ -30,6 +30,42 @@ export function randomToken(bytes = 32) {
 export async function sha256Hex(value) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Validate and normalize an HTTP(S) base URL shared by readiness checks and
+// execution backend clients (InstaBoxClient and LocalRunnerClient).
+// Rejects query strings and fragments (including bare "?" or "#") so appending
+// API paths such as "/v1/exec" cannot silently rewrite the request path to "/".
+// When `defaultUrl` is provided, undefined / null / whitespace-only overrides
+// consistently fall back to `defaultUrl`.
+export function normalizeHttpBaseUrl(raw, name, { defaultUrl } = {}) {
+  if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) {
+    if (defaultUrl !== undefined) return defaultUrl.replace(/\/+$/, "");
+    throw new Error(`${name} secret is not set`);
+  }
+  if (typeof raw !== "string") {
+    throw new Error(`invalid ${name}: expected an http:// or https:// URL`);
+  }
+  if (/[\0\r\n]/.test(raw)) {
+    throw new Error(`invalid ${name}: contains control characters`);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    throw new Error(`invalid ${name}: must not include query string or fragment`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`invalid ${name}: expected an http:// or https:// URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`invalid ${name}: expected an http:// or https:// URL`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`invalid ${name}: must not include query string or fragment`);
+  }
+  return trimmed.replace(/\/+$/, "");
 }
 
 // Truncate a string to at most maxBytes of UTF-8, keeping the head and the

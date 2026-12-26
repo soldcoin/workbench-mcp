@@ -5,35 +5,27 @@
 // machine. The runner is assumed to be already running on the operator's host,
 // so withLease executes the callback directly without an activity-lease round trip.
 
+import { normalizeHttpBaseUrl } from "./util.js";
+
 export class LocalRunnerClient {
   constructor(env, deps = {}) {
-    this.base = (deps.runnerUrl ?? env?.RUNNER_URL ?? "").trim().replace(/\/+$/, "");
+    this.rawBase = deps.runnerUrl ?? env?.RUNNER_URL;
     this.token = deps.runnerToken ?? env?.RUNNER_TOKEN;
     this.workspaceDir = deps.workspaceDir || env?.WORKSPACE_DIR;
     this.fetchImpl = deps.fetchImpl || fetch.bind(globalThis);
   }
 
   validateConfig() {
-    if (!this.base) {
-      throw new Error("RUNNER_URL secret is not set (set it to your local/self-hosted runner base URL)");
-    }
-    let parsed;
-    try {
-      parsed = new URL(this.base);
-    } catch {
-      throw new Error(`invalid RUNNER_URL: ${JSON.stringify(this.base)} (expected an http:// or https:// URL)`);
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`invalid RUNNER_URL: ${JSON.stringify(this.base)} (expected an http:// or https:// URL)`);
-    }
-    if (!this.token) {
+    const base = normalizeHttpBaseUrl(this.rawBase, "RUNNER_URL");
+    if (typeof this.token !== "string" || !this.token.trim()) {
       throw new Error("RUNNER_TOKEN secret is not set");
     }
+    return base;
   }
 
   async request(path, init = {}) {
-    this.validateConfig();
-    const url = `${this.base}${path}`;
+    const base = this.validateConfig();
+    const url = `${base}${path}`;
     const res = await this.fetchImpl(url, {
       ...init,
       headers: {

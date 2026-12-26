@@ -10,6 +10,8 @@ import { base64UrlEncode } from "./util.js";
 export const REPO_OWNER = "example-owner";
 export const REPO_NAME = "project-a";
 
+const ALLOWED_PRIVATE_KEY_LABELS = new Set(["RSA PRIVATE KEY", "PRIVATE KEY"]);
+
 // GitHub issues App private keys as PKCS#1 PEM ("BEGIN RSA PRIVATE KEY"),
 // but WebCrypto importKey only accepts PKCS#8. Wrap PKCS#1 DER in the
 // PKCS#8 envelope: SEQUENCE { INTEGER 0, SEQUENCE { OID rsaEncryption,
@@ -31,26 +33,39 @@ export function pkcs1DerToPkcs8(pkcs1Der) {
 }
 
 export function pemToPkcs8Der(pem) {
-  // Secrets pasted via CLI sometimes arrive with literal "\n" escapes.
-  let normalized = String(pem).replace(/\\n/g, "\n").trim();
-  // cf CLI arg parsing chokes on multi-line --text values, so the owner may
-  // paste the whole PEM base64-encoded as one line; unwrap that here.
-  if (!normalized.includes("BEGIN")) {
-    try {
-      const decoded = atob(normalized.replace(/\s+/g, ""));
-      if (decoded.includes("BEGIN")) normalized = decoded;
-    } catch { /* not base64; fall through to the PEM path and its error */ }
-  }
-  const beginMatch = /-----BEGIN [^-]+-----/.exec(normalized);
-  const endMatch = /-----END [^-]+-----/.exec(normalized);
-  if (!beginMatch || !endMatch || beginMatch.index >= endMatch.index) {
+  if (typeof pem !== "string") {
     throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
   }
-  const isPkcs1 = normalized.includes("BEGIN RSA PRIVATE KEY");
-  const b64 = normalized
-    .slice(beginMatch.index + beginMatch[0].length, endMatch.index)
-    .replace(/\s+/g, "");
-  if (!b64) throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
+  // Secrets pasted via CLI sometimes arrive with literal "\n" escapes.
+  let normalized = pem.replace(/\\n/g, "\n").trim();
+  if (!normalized) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
+  }
+  // cf CLI arg parsing chokes on multi-line --text values, so the owner may
+  // paste the whole PEM base64-encoded as one line; unwrap that here.
+  if (!normalized.includes("-----BEGIN ")) {
+    try {
+      const decoded = atob(normalized.replace(/\s+/g, ""));
+      if (decoded.includes("-----BEGIN ")) {
+        normalized = decoded.replace(/\\n/g, "\n").trim();
+      }
+    } catch { /* not base64; fall through to the PEM path and its error */ }
+  }
+  const match = /^-----BEGIN ([A-Z0-9 ]+)-----\s*([\s\S]*?)\s*-----END ([A-Z0-9 ]+)-----$/.exec(normalized);
+  if (!match) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
+  }
+  const [, beginLabel, body, endLabel] = match;
+  if (beginLabel !== endLabel) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY has mismatched PEM labels");
+  }
+  if (!ALLOWED_PRIVATE_KEY_LABELS.has(beginLabel)) {
+    throw new Error(`GITHUB_APP_PRIVATE_KEY has unsupported PEM label: ${beginLabel}`);
+  }
+  const b64 = body.replace(/\s+/g, "");
+  if (!b64 || !/^[A-Za-z0-9+/]+=*$/.test(b64) || b64.length % 4 === 1) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
+  }
   let bin;
   try {
     bin = atob(b64);
@@ -60,19 +75,26 @@ export function pemToPkcs8Der(pem) {
   if (!bin.length) throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
   const der = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) der[i] = bin.charCodeAt(i);
-  return isPkcs1 ? pkcs1DerToPkcs8(der) : der;
+  return beginLabel === "RSA PRIVATE KEY" ? pkcs1DerToPkcs8(der) : der;
 }
 
-export async function signAppJwt(env, nowSeconds = Math.floor(Date.now() / 1000)) {
-  if (!env.GITHUB_APP_ID) throw new Error("GITHUB_APP_ID secret is not set");
-  if (!env.GITHUB_APP_PRIVATE_KEY) throw new Error("GITHUB_APP_PRIVATE_KEY secret is not set");
-  const key = await crypto.subtle.importKey(
+// Local WebCrypto RSA signing-key import shared by readiness checks and JWT signing.
+export async function importGitHubAppPrivateKey(pem) {
+  if (typeof pem !== "string" || !pem.trim()) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY secret is not set");
+  }
+  return crypto.subtle.importKey(
     "pkcs8",
-    pemToPkcs8Der(env.GITHUB_APP_PRIVATE_KEY),
+    pemToPkcs8Der(pem),
     { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
     false,
     ["sign"],
   );
+}
+
+export async function signAppJwt(env, nowSeconds = Math.floor(Date.now() / 1000)) {
+  if (!env.GITHUB_APP_ID) throw new Error("GITHUB_APP_ID secret is not set");
+  const key = await importGitHubAppPrivateKey(env.GITHUB_APP_PRIVATE_KEY);
   const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const payload = base64UrlEncode(JSON.stringify({
     iat: nowSeconds - 60, // clock-skew allowance, per GitHub docs

@@ -1,13 +1,14 @@
 // Centralized runtime configuration and readiness validation for workbench-mcp.
 //
-// Deploy-time secret bindings are intentionally omitted from cloudflare.config.ts
-// so fresh Deploy to Cloudflare wizard deployments can publish before secrets are
-// entered. Instead, this module enforces all core and selected-backend settings
-// locally at runtime (with zero network calls or backend wake-ups) and is checked
-// by /readyz, OAuth endpoints, and protected MCP endpoints.
+// Deploy-time secret bindings are intentionally omitted from production and
+// preview builds in cloudflare.config.ts so fresh Deploy to Cloudflare wizard
+// deployments can publish before secrets are entered. Instead, this module
+// enforces all core and selected-backend settings locally at runtime (with
+// zero network calls or backend wake-ups) and is checked by /readyz, OAuth
+// endpoints, and protected MCP endpoints.
 
 import { resolveExecutionBackend, validateBackendConfig } from "./executor.js";
-import { pemToPkcs8Der } from "./github.js";
+import { importGitHubAppPrivateKey } from "./github.js";
 import { parsePasswordHash } from "./oauth.js";
 import { getWorkspaces, resolveMainHost } from "./workspaces.js";
 
@@ -50,15 +51,12 @@ export function validatePasswordHashFormat(raw) {
   return null;
 }
 
-function validatePrivateKeyPem(raw) {
+async function validatePrivateKeyPem(raw) {
   if (!isNonEmptyString(raw)) return "GITHUB_APP_PRIVATE_KEY is missing";
   try {
-    const der = pemToPkcs8Der(raw);
-    if (!(der instanceof Uint8Array) || der.length === 0) {
-      return "GITHUB_APP_PRIVATE_KEY decoded to empty DER";
-    }
+    await importGitHubAppPrivateKey(raw);
   } catch (err) {
-    return err?.message || "GITHUB_APP_PRIVATE_KEY could not be parsed as PEM";
+    return err?.message || "GITHUB_APP_PRIVATE_KEY could not be imported as an RSA signing key";
   }
   return null;
 }
@@ -66,7 +64,7 @@ function validatePrivateKeyPem(raw) {
 // Validate all required runtime settings locally without network I/O.
 // The returned `reasons` array is strictly internal (for tests/debugging) and
 // must never be exposed in public HTTP responses.
-export function validateRuntimeConfig(env) {
+export async function validateRuntimeConfig(env) {
   const reasons = [];
 
   try {
@@ -88,7 +86,7 @@ export function validateRuntimeConfig(env) {
     reasons.push("GITHUB_APP_ID is missing");
   }
 
-  const pemErr = validatePrivateKeyPem(env?.GITHUB_APP_PRIVATE_KEY);
+  const pemErr = await validatePrivateKeyPem(env?.GITHUB_APP_PRIVATE_KEY);
   if (pemErr) reasons.push(pemErr);
 
   if (!isNonEmptyString(env?.OAUTH_SIGNING_KEY)) {
@@ -120,6 +118,6 @@ export function validateRuntimeConfig(env) {
   });
 }
 
-export function isRuntimeReady(env) {
-  return validateRuntimeConfig(env).ready;
+export async function isRuntimeReady(env) {
+  return (await validateRuntimeConfig(env)).ready;
 }

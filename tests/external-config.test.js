@@ -1,11 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { generateKeyPairSync } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { handleRequest } from "../src/index.js";
 import { signBlob } from "../src/oauth.js";
 import { callTool, toolsForWorkspace, PY_BUNDLE_HELPERS } from "../src/tools.js";
@@ -112,6 +113,107 @@ function assertNoDeployTimeSecretBindings(workerConfig) {
     [],
     `cloudflare.config.ts must not declare deploy-time secret bindings (found: ${secretBindings.join(", ")})`,
   );
+}
+
+function allocateFreePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      server.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function runWithCfDev(devVarsContent, fn) {
+  const nodeModulesDir = findNodeModulesDir(REPO_ROOT);
+  const cfBin = path.join(nodeModulesDir, "cf", "bin", "cf");
+  const port = await allocateFreePort();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "workbench-mcp-cf-dev-"));
+  let child = null;
+  let logs = "";
+  try {
+    for (const entry of ["package.json", "vite.config.ts", "cloudflare.config.ts", "src"]) {
+      fs.symlinkSync(path.join(REPO_ROOT, entry), path.join(tmpDir, entry));
+    }
+    fs.symlinkSync(nodeModulesDir, path.join(tmpDir, "node_modules"));
+    fs.writeFileSync(path.join(tmpDir, ".dev.vars"), devVarsContent, "utf8");
+
+    const devEnv = { ...process.env };
+    delete devEnv.WORKBENCH_DOMAINS;
+    delete devEnv.WORKBENCH_WORKERS_DEV;
+
+    child = spawn(
+      process.execPath,
+      [cfBin, "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"],
+      {
+        cwd: tmpDir,
+        env: devEnv,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    child.stdout.on("data", (chunk) => {
+      logs += chunk.toString();
+    });
+    child.stderr.on("data", (chunk) => {
+      logs += chunk.toString();
+    });
+
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const deadline = Date.now() + 25000;
+    let ready = false;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) {
+        throw new Error(`cf dev exited early with code ${child.exitCode}:\n${logs}`);
+      }
+      try {
+        const res = await fetch(`${baseUrl}/healthz`);
+        if (res.status === 200) {
+          ready = true;
+          break;
+        }
+      } catch {
+        // Server still starting.
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (!ready) {
+      throw new Error(`cf dev did not become reachable at ${baseUrl} within 25s:\n${logs}`);
+    }
+
+    return await fn(baseUrl);
+  } finally {
+    if (child && child.exitCode === null) {
+      try {
+        process.kill(-child.pid, "SIGTERM");
+      } catch {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+      }
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+          resolve();
+        }, 3000);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 const CUSTOM_WORKSPACES_OBJ = {
@@ -583,17 +685,84 @@ test("built Worker configuration declares no deploy-time secret bindings so fres
   assertNoDeployTimeSecretBindings(workerConfig);
 });
 
-test("deploy-time secret binding check rejects an accidental bindings.secret() entry", () => {
+test("deploy-time secret binding check rejects an accidental unconditional bindings.secret() entry", () => {
   const configSource = fs.readFileSync(path.join(REPO_ROOT, "cloudflare.config.ts"), "utf8");
-  const modifiedSource = configSource
-    .replace('import { defineConfig } from "cf/config";', 'import { bindings, defineConfig } from "cf/config";')
-    .replace(
-      "observability: { enabled: true },",
-      "observability: { enabled: true },\n    env: { WORKSPACE_DIR: bindings.secret() },",
-    );
-  assert.notEqual(modifiedSource, configSource, "expected observability block in config");
+  const modifiedSource = configSource.replace(
+    '...(mode === "development" && !isPreview ? { env: devLocalBindings } : {}),',
+    "env: { WORKSPACE_DIR: bindings.secret() },",
+  );
+  assert.notEqual(modifiedSource, configSource, "expected development-only env spread in config");
 
   const workerConfig = buildWorkerConfig(modifiedSource);
   assert.equal(extractSecretBindings(workerConfig).includes("WORKSPACE_DIR"), true);
   assert.throws(() => assertNoDeployTimeSecretBindings(workerConfig), assert.AssertionError);
+});
+
+test("cloudflare.config.ts development bindings stay in sync with .dev.vars.example template keys", () => {
+  const templateText = fs.readFileSync(path.join(REPO_ROOT, ".dev.vars.example"), "utf8");
+  const templateKeys = new Set();
+  for (const line of templateText.split(/\r?\n/)) {
+    const m = /^#?\s*([A-Z][A-Z0-9_]+)=/.exec(line);
+    if (m) templateKeys.add(m[1]);
+  }
+  const configText = fs.readFileSync(path.join(REPO_ROOT, "cloudflare.config.ts"), "utf8");
+  const devBindingsBlock = /const devLocalBindings = \{([\s\S]*?)\};/.exec(configText);
+  assert.ok(devBindingsBlock, "expected devLocalBindings block in cloudflare.config.ts");
+  const declaredKeys = new Set(
+    [...devBindingsBlock[1].matchAll(/([A-Z][A-Z0-9_]+):\s*bindings\.secret\(\)/g)].map((m) => m[1]),
+  );
+  assert.deepEqual([...declaredKeys].sort(), [...templateKeys].sort());
+});
+
+test("cf dev loads .dev.vars for both InstaBox and local runner backends independently", async () => {
+  const escapedPem = TEST_PEM.replace(/\n/g, "\\n");
+  const cases = [
+    [
+      "instabox backend",
+      [
+        "WORKSPACE_DIR=/data/home/workspaces/project-a",
+        "GITHUB_APP_ID=123456",
+        `GITHUB_APP_PRIVATE_KEY=${escapedPem}`,
+        "OAUTH_SIGNING_KEY=dev-signing-key-placeholder",
+        `MCP_OAUTH_PASSWORD_HASH=${TEST_PASSWORD_HASH}`,
+        "INSTABOX_API_KEY=ibk_dev_placeholder",
+        "INSTABOX_MACHINE_ID=machine-dev-01",
+      ].join("\n") + "\n",
+    ],
+    [
+      "local runner backend",
+      [
+        "WORKSPACE_DIR=/home/runner/workbench/workspaces/project-a",
+        "WORKBENCH_HOME=/home/runner/workbench",
+        "GITHUB_APP_ID=123456",
+        `GITHUB_APP_PRIVATE_KEY=${escapedPem}`,
+        "OAUTH_SIGNING_KEY=dev-signing-key-placeholder",
+        `MCP_OAUTH_PASSWORD_HASH=${TEST_PASSWORD_HASH}`,
+        "EXECUTION_BACKEND=local",
+        "RUNNER_URL=http://127.0.0.1:8788",
+        "RUNNER_TOKEN=dev-runner-token-placeholder",
+      ].join("\n") + "\n",
+    ],
+  ];
+
+  for (const [label, devVars] of cases) {
+    await runWithCfDev(devVars, async (baseUrl) => {
+      const healthRes = await fetch(`${baseUrl}/healthz`);
+      assert.equal(healthRes.status, 200, `${label}: /healthz should return 200`);
+      assert.deepEqual(await healthRes.json(), { ok: true });
+
+      const readyRes = await fetch(`${baseUrl}/readyz`);
+      assert.equal(readyRes.status, 200, `${label}: /readyz should return 200`);
+      assert.deepEqual(await readyRes.json(), { ready: true });
+
+      const regRes = await fetch(`${baseUrl}/oauth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ redirect_uris: ["https://client.example.test/cb"] }),
+      });
+      assert.equal(regRes.status, 201, `${label}: /oauth/register should return 201`);
+      const regJson = await regRes.json();
+      assert.ok(regJson.client_id, `${label}: expected client_id in registration response`);
+    });
+  }
 });

@@ -8,8 +8,9 @@
 // with zero config changes; if only RUNNER_URL is configured, "local" is
 // selected automatically. Invalid EXECUTION_BACKEND values fail closed.
 
-import { InstaBoxClient } from "./instabox.js";
+import { DEFAULT_INSTABOX_API_BASE, InstaBoxClient } from "./instabox.js";
 import { LocalRunnerClient } from "./local-runner.js";
+import { normalizeHttpBaseUrl } from "./util.js";
 
 const VALID_BACKENDS = new Set(["instabox", "local"]);
 
@@ -17,21 +18,8 @@ function hasNonEmptyString(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-export function validateHttpUrl(raw, name) {
-  if (!hasNonEmptyString(raw)) {
-    throw new Error(`${name} secret is not set`);
-  }
-  const trimmed = raw.trim();
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error(`invalid ${name}: expected an http:// or https:// URL`);
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`invalid ${name}: expected an http:// or https:// URL`);
-  }
-  return trimmed.replace(/\/+$/, "");
+export function validateHttpUrl(raw, name, options) {
+  return normalizeHttpBaseUrl(raw, name, options);
 }
 
 export function resolveExecutionBackend(env) {
@@ -57,11 +45,11 @@ export function resolveExecutionBackend(env) {
 export function validateBackendConfig(env) {
   const backend = resolveExecutionBackend(env);
   if (backend === "local") {
-    validateHttpUrl(env?.RUNNER_URL, "RUNNER_URL");
+    const baseUrl = normalizeHttpBaseUrl(env?.RUNNER_URL, "RUNNER_URL");
     if (!hasNonEmptyString(env?.RUNNER_TOKEN)) {
       throw new Error("RUNNER_TOKEN secret is not set");
     }
-    return { backend };
+    return { backend, baseUrl };
   }
   if (!hasNonEmptyString(env?.INSTABOX_API_KEY)) {
     throw new Error("INSTABOX_API_KEY secret is not set");
@@ -69,11 +57,10 @@ export function validateBackendConfig(env) {
   if (!hasNonEmptyString(env?.INSTABOX_MACHINE_ID)) {
     throw new Error("INSTABOX_MACHINE_ID secret is not set");
   }
-  const apiBase = env?.INSTABOX_API_BASE;
-  if (apiBase !== undefined && apiBase !== null && String(apiBase).trim() !== "") {
-    validateHttpUrl(typeof apiBase === "string" ? apiBase : "", "INSTABOX_API_BASE");
-  }
-  return { backend };
+  const baseUrl = normalizeHttpBaseUrl(env?.INSTABOX_API_BASE, "INSTABOX_API_BASE", {
+    defaultUrl: DEFAULT_INSTABOX_API_BASE,
+  });
+  return { backend, baseUrl };
 }
 
 export function createExecutorClient(env, deps = {}) {

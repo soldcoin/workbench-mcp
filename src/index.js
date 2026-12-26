@@ -60,7 +60,7 @@ async function handleMcp(request, env, deps, route) {
   }
   if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
 
-  if (!isRuntimeReady(env)) {
+  if (!(await isRuntimeReady(env))) {
     return json(
       { jsonrpc: "2.0", id: null, error: { code: -32000, message: "service unavailable" } },
       503,
@@ -163,7 +163,7 @@ export async function handleRequest(request, env = {}, deps = {}) {
   const origin = url.origin;
   try {
     if (url.pathname === "/readyz") {
-      const { ready } = validateRuntimeConfig(env);
+      const { ready } = await validateRuntimeConfig(env);
       return json({ ready }, ready ? 200 : 503, { "Cache-Control": "no-store" });
     }
 
@@ -191,17 +191,17 @@ export async function handleRequest(request, env = {}, deps = {}) {
         return json(authorizationServerMetadata(origin));
       case "/oauth/register":
         if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
-        if (!isRuntimeReady(env)) return serviceUnavailableResponse();
+        if (!(await isRuntimeReady(env))) return serviceUnavailableResponse();
         return await handleRegister(request, env);
       case "/oauth/authorize":
-        if (!isRuntimeReady(env)) return serviceUnavailableResponse();
+        if (!(await isRuntimeReady(env))) return serviceUnavailableResponse();
         return await handleAuthorize(request, env, origin);
       case "/oauth/approve":
-        if (!isRuntimeReady(env)) return serviceUnavailableResponse();
+        if (!(await isRuntimeReady(env))) return serviceUnavailableResponse();
         return await (request.method === "POST" ? handleApproveSubmit(request, env) : handleApprovePage(request, env));
       case "/oauth/token":
         if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
-        if (!isRuntimeReady(env)) return serviceUnavailableResponse();
+        if (!(await isRuntimeReady(env))) return serviceUnavailableResponse();
         return await handleToken(request, env);
       default:
         break;
