@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { generateKeyPairSync } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { handleRequest } from "../src/index.js";
@@ -16,6 +19,120 @@ import {
   resolveWorkspaceRoute,
   workspaceIdFromResource,
 } from "../src/workspaces.js";
+
+const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const EXPECTED_REQUIRED_SECRETS = [
+  "GITHUB_APP_ID",
+  "GITHUB_APP_PRIVATE_KEY",
+  "MCP_OAUTH_PASSWORD_HASH",
+  "OAUTH_SIGNING_KEY",
+  "WORKSPACE_DIR",
+];
+const OPTIONAL_OR_CONDITIONAL_SECRETS = [
+  "WORKSPACES_JSON",
+  "MAIN_HOST",
+  "EXECUTION_BACKEND",
+  "WORKBENCH_HOME",
+  "INSTABOX_API_KEY",
+  "INSTABOX_MACHINE_ID",
+  "INSTABOX_API_BASE",
+  "RUNNER_URL",
+  "RUNNER_TOKEN",
+  "GITHUB_INSTALLATION_ID",
+  "CF_API_TOKEN",
+  "CF_ACCOUNT_ID",
+];
+
+function findNodeModulesDir(startDir) {
+  let dir = path.resolve(startDir);
+  while (true) {
+    const candidate = path.join(dir, "node_modules");
+    if (
+      fs.existsSync(path.join(candidate, "cf", "bin", "cf")) &&
+      fs.existsSync(path.join(candidate, "@cloudflare", "vite-plugin", "package.json"))
+    ) {
+      return candidate;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      throw new Error("Could not locate node_modules containing cf and @cloudflare/vite-plugin");
+    }
+    dir = parent;
+  }
+}
+
+function buildWorkerConfig(configSourceOverride) {
+  const nodeModulesDir = findNodeModulesDir(REPO_ROOT);
+  const cfBin = path.join(nodeModulesDir, "cf", "bin", "cf");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "workbench-mcp-cf-build-"));
+  try {
+    for (const entry of ["package.json", "vite.config.ts", "src"]) {
+      fs.symlinkSync(path.join(REPO_ROOT, entry), path.join(tmpDir, entry));
+    }
+    fs.symlinkSync(nodeModulesDir, path.join(tmpDir, "node_modules"));
+    if (typeof configSourceOverride === "string") {
+      fs.writeFileSync(path.join(tmpDir, "cloudflare.config.ts"), configSourceOverride, "utf8");
+    } else {
+      fs.symlinkSync(
+        path.join(REPO_ROOT, "cloudflare.config.ts"),
+        path.join(tmpDir, "cloudflare.config.ts"),
+      );
+    }
+
+    const buildEnv = { ...process.env };
+    delete buildEnv.WORKBENCH_DOMAINS;
+    delete buildEnv.WORKBENCH_WORKERS_DEV;
+
+    const res = spawnSync(process.execPath, [cfBin, "build"], {
+      cwd: tmpDir,
+      encoding: "utf8",
+      env: buildEnv,
+    });
+    assert.equal(
+      res.status,
+      0,
+      `cf build failed (exit ${res.status}):\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`,
+    );
+
+    const configPath = path.join(
+      tmpDir,
+      ".cloudflare",
+      "output",
+      "v1",
+      "workers",
+      "default",
+      "worker.config.json",
+    );
+    return JSON.parse(fs.readFileSync(configPath, "utf8"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function extractSecretBindings(workerConfig) {
+  const names = new Set();
+  if (workerConfig?.env && typeof workerConfig.env === "object") {
+    for (const [name, binding] of Object.entries(workerConfig.env)) {
+      if (binding?.type === "secret") names.add(name);
+    }
+  }
+  if (Array.isArray(workerConfig?.secrets?.required)) {
+    for (const name of workerConfig.secrets.required) names.add(name);
+  }
+  return Array.from(names).sort();
+}
+
+function assertRequiredSecretBindings(workerConfig) {
+  const secretBindings = extractSecretBindings(workerConfig);
+  assert.deepEqual(secretBindings, EXPECTED_REQUIRED_SECRETS);
+  for (const name of OPTIONAL_OR_CONDITIONAL_SECRETS) {
+    assert.equal(
+      secretBindings.includes(name),
+      false,
+      `${name} must not be declared as a required secret binding`,
+    );
+  }
+}
 
 const CUSTOM_WORKSPACES_OBJ = {
   "service-alpha": {
@@ -475,36 +592,20 @@ test("MAIN_HOST derivation, Host header forwarding, and workers.dev path mode", 
   );
 });
 
-test("cloudflare.config.ts only marks unconditionally required secrets with bindings.secret()", () => {
-  const configSource = fs.readFileSync(new URL("../cloudflare.config.ts", import.meta.url), "utf8");
-  const declared = Array.from(
-    configSource.matchAll(/^\s*([A-Z0-9_]+)\s*:\s*bindings\.secret\(\)\s*,?\s*$/gm),
-    (m) => m[1],
-  ).sort();
+test("built Worker configuration declares only unconditionally required secret bindings", () => {
+  const workerConfig = buildWorkerConfig();
+  assertRequiredSecretBindings(workerConfig);
+});
 
-  assert.deepEqual(declared, [
-    "GITHUB_APP_ID",
-    "GITHUB_APP_PRIVATE_KEY",
-    "MCP_OAUTH_PASSWORD_HASH",
-    "OAUTH_SIGNING_KEY",
-    "WORKSPACE_DIR",
-  ]);
+test("required secret check rejects an extra secret binding with a trailing comment", () => {
+  const configSource = fs.readFileSync(path.join(REPO_ROOT, "cloudflare.config.ts"), "utf8");
+  const modifiedSource = configSource.replace(
+    "WORKSPACE_DIR: bindings.secret(),",
+    "WORKSPACE_DIR: bindings.secret(),\n      RUNNER_TOKEN: bindings.secret(), // optional",
+  );
+  assert.notEqual(modifiedSource, configSource, "expected WORKSPACE_DIR secret binding in config");
 
-  const optionalOrConditional = [
-    "WORKSPACES_JSON",
-    "MAIN_HOST",
-    "EXECUTION_BACKEND",
-    "WORKBENCH_HOME",
-    "INSTABOX_API_KEY",
-    "INSTABOX_MACHINE_ID",
-    "INSTABOX_API_BASE",
-    "RUNNER_URL",
-    "RUNNER_TOKEN",
-    "GITHUB_INSTALLATION_ID",
-    "CF_API_TOKEN",
-    "CF_ACCOUNT_ID",
-  ];
-  for (const name of optionalOrConditional) {
-    assert.equal(declared.includes(name), false, `${name} must not be a required bindings.secret()`);
-  }
+  const workerConfig = buildWorkerConfig(modifiedSource);
+  assert.equal(extractSecretBindings(workerConfig).includes("RUNNER_TOKEN"), true);
+  assert.throws(() => assertRequiredSecretBindings(workerConfig), assert.AssertionError);
 });

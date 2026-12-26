@@ -1,6 +1,6 @@
 # Copy to .dev.vars for local development, or set each name as a Worker
-# secret in production (npx cf workers secrets update). Placeholder values
-# only -- never commit real credentials or personal workspace configs.
+# secret in production (npx cf workers secrets update <NAME> --type secret_text).
+# Placeholder values only -- never commit real credentials or personal workspace configs.
 
 # Optional: externalized workspace registry JSON (falls back to the built-in
 # example registry in src/workspaces.js when unset; fails closed on invalid JSON
