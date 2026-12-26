@@ -21,27 +21,10 @@ import {
 } from "../src/workspaces.js";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
-const EXPECTED_REQUIRED_SECRETS = [
-  "GITHUB_APP_ID",
-  "GITHUB_APP_PRIVATE_KEY",
-  "MCP_OAUTH_PASSWORD_HASH",
-  "OAUTH_SIGNING_KEY",
-  "WORKSPACE_DIR",
-];
-const OPTIONAL_OR_CONDITIONAL_SECRETS = [
-  "WORKSPACES_JSON",
-  "MAIN_HOST",
-  "EXECUTION_BACKEND",
-  "WORKBENCH_HOME",
-  "INSTABOX_API_KEY",
-  "INSTABOX_MACHINE_ID",
-  "INSTABOX_API_BASE",
-  "RUNNER_URL",
-  "RUNNER_TOKEN",
-  "GITHUB_INSTALLATION_ID",
-  "CF_API_TOKEN",
-  "CF_ACCOUNT_ID",
-];
+const { privateKey: TEST_RSA_KEY } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const TEST_PEM = TEST_RSA_KEY.export({ type: "pkcs1", format: "pem" });
+const TEST_PASSWORD_HASH =
+  "pbkdf2_sha256:10000:AAAAAAAAAAAAAAAAAAAAAA==:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 function findNodeModulesDir(startDir) {
   let dir = path.resolve(startDir);
@@ -122,16 +105,13 @@ function extractSecretBindings(workerConfig) {
   return Array.from(names).sort();
 }
 
-function assertRequiredSecretBindings(workerConfig) {
+function assertNoDeployTimeSecretBindings(workerConfig) {
   const secretBindings = extractSecretBindings(workerConfig);
-  assert.deepEqual(secretBindings, EXPECTED_REQUIRED_SECRETS);
-  for (const name of OPTIONAL_OR_CONDITIONAL_SECRETS) {
-    assert.equal(
-      secretBindings.includes(name),
-      false,
-      `${name} must not be declared as a required secret binding`,
-    );
-  }
+  assert.deepEqual(
+    secretBindings,
+    [],
+    `cloudflare.config.ts must not declare deploy-time secret bindings (found: ${secretBindings.join(", ")})`,
+  );
 }
 
 const CUSTOM_WORKSPACES_OBJ = {
@@ -172,7 +152,13 @@ const CUSTOM_WORKSPACES_OBJ = {
 };
 
 const CUSTOM_ENV = {
+  WORKSPACE_DIR: "/data/home/workspaces/service-alpha",
+  GITHUB_APP_ID: "123456",
+  GITHUB_APP_PRIVATE_KEY: TEST_PEM,
   OAUTH_SIGNING_KEY: "test-signing-key-placeholder",
+  MCP_OAUTH_PASSWORD_HASH: TEST_PASSWORD_HASH,
+  INSTABOX_API_KEY: "ibk_test_placeholder",
+  INSTABOX_MACHINE_ID: "m_test",
   WORKSPACES_JSON: JSON.stringify(CUSTOM_WORKSPACES_OBJ),
 };
 
@@ -592,20 +578,22 @@ test("MAIN_HOST derivation, Host header forwarding, and workers.dev path mode", 
   );
 });
 
-test("built Worker configuration declares only unconditionally required secret bindings", () => {
+test("built Worker configuration declares no deploy-time secret bindings so fresh Deploy Button publishes cleanly", () => {
   const workerConfig = buildWorkerConfig();
-  assertRequiredSecretBindings(workerConfig);
+  assertNoDeployTimeSecretBindings(workerConfig);
 });
 
-test("required secret check rejects an extra secret binding with a trailing comment", () => {
+test("deploy-time secret binding check rejects an accidental bindings.secret() entry", () => {
   const configSource = fs.readFileSync(path.join(REPO_ROOT, "cloudflare.config.ts"), "utf8");
-  const modifiedSource = configSource.replace(
-    "WORKSPACE_DIR: bindings.secret(),",
-    "WORKSPACE_DIR: bindings.secret(),\n      RUNNER_TOKEN: bindings.secret(), // optional",
-  );
-  assert.notEqual(modifiedSource, configSource, "expected WORKSPACE_DIR secret binding in config");
+  const modifiedSource = configSource
+    .replace('import { defineConfig } from "cf/config";', 'import { bindings, defineConfig } from "cf/config";')
+    .replace(
+      "observability: { enabled: true },",
+      "observability: { enabled: true },\n    env: { WORKSPACE_DIR: bindings.secret() },",
+    );
+  assert.notEqual(modifiedSource, configSource, "expected observability block in config");
 
   const workerConfig = buildWorkerConfig(modifiedSource);
-  assert.equal(extractSecretBindings(workerConfig).includes("RUNNER_TOKEN"), true);
-  assert.throws(() => assertRequiredSecretBindings(workerConfig), assert.AssertionError);
+  assert.equal(extractSecretBindings(workerConfig).includes("WORKSPACE_DIR"), true);
+  assert.throws(() => assertNoDeployTimeSecretBindings(workerConfig), assert.AssertionError);
 });

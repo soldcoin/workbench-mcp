@@ -41,10 +41,23 @@ export function pemToPkcs8Der(pem) {
       if (decoded.includes("BEGIN")) normalized = decoded;
     } catch { /* not base64; fall through to the PEM path and its error */ }
   }
+  const beginMatch = /-----BEGIN [^-]+-----/.exec(normalized);
+  const endMatch = /-----END [^-]+-----/.exec(normalized);
+  if (!beginMatch || !endMatch || beginMatch.index >= endMatch.index) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
+  }
   const isPkcs1 = normalized.includes("BEGIN RSA PRIVATE KEY");
-  const b64 = normalized.replace(/-----BEGIN [^-]+-----/, "").replace(/-----END [^-]+-----/, "").replace(/\s+/g, "");
+  const b64 = normalized
+    .slice(beginMatch.index + beginMatch[0].length, endMatch.index)
+    .replace(/\s+/g, "");
   if (!b64) throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
-  const bin = atob(b64);
+  let bin;
+  try {
+    bin = atob(b64);
+  } catch {
+    throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
+  }
+  if (!bin.length) throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
   const der = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) der[i] = bin.charCodeAt(i);
   return isPkcs1 ? pkcs1DerToPkcs8(der) : der;

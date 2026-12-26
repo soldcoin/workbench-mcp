@@ -1,4 +1,4 @@
-import { bindings, defineConfig } from "cf/config";
+import { defineConfig } from "cf/config";
 import * as entrypoint from "./src/index.js" with { type: "cf-worker" };
 
 // Optional deploy-time environment variables (never committed):
@@ -20,19 +20,14 @@ export default defineConfig({
     ...(customDomains.length > 0 ? { domains: customDomains } : {}),
     workersDev,
     observability: { enabled: true },
-    // Only declare unconditionally required runtime secrets here: cf compiles
-    // every bindings.secret() entry into secrets.required, blocking deployment
-    // when absent. Optional and backend-specific secrets (WORKSPACES_JSON,
-    // MAIN_HOST, EXECUTION_BACKEND, WORKBENCH_HOME, INSTABOX_API_KEY,
-    // INSTABOX_MACHINE_ID, INSTABOX_API_BASE, RUNNER_URL, RUNNER_TOKEN,
-    // GITHUB_INSTALLATION_ID, CF_API_TOKEN, CF_ACCOUNT_ID) are preserved across
-    // deploys by cf and read from env at runtime; see README.md and .dev.vars.example.
-    env: {
-      WORKSPACE_DIR: bindings.secret(),
-      GITHUB_APP_ID: bindings.secret(),
-      GITHUB_APP_PRIVATE_KEY: bindings.secret(),
-      OAUTH_SIGNING_KEY: bindings.secret(),
-      MCP_OAUTH_PASSWORD_HASH: bindings.secret(),
-    },
+    // Runtime secrets are intentionally NOT declared via bindings.secret() here:
+    // Cloudflare's Deploy to Cloudflare wizard skips setup-page secret prompts
+    // for `cf` projects, and `cf deploy` rejects a brand-new Worker when
+    // secrets.required is non-empty. Instead, src/config.js enforces all five
+    // core secrets (WORKSPACE_DIR, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY,
+    // OAUTH_SIGNING_KEY, MCP_OAUTH_PASSWORD_HASH) plus the selected execution
+    // backend's secrets fail-closed at runtime (/readyz, OAuth, and MCP).
+    // `cf deploy` preserves existing remote Worker secrets across redeploys
+    // (`keepSecrets: true`). See README.md and .dev.vars.example.
   },
 });

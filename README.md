@@ -4,17 +4,111 @@
 
 All workspace definitions, governance terms, execution backend settings, and hostnames are configured through Worker environment secrets, so personal repositories and domains stay outside the codebase.
 
-## Deployment
+## Quick Start
 
-### Prerequisites
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/soldcoin/workbench-mcp)
 
-1. A Cloudflare account.
-2. An execution environment — choose **either**:
-   - **Option A (InstaBox)**: an InstaBox machine.
-   - **Option B (Local / self-hosted runner)**: a **dedicated non-root execution environment** (such as a dedicated VM, container, or isolated non-root OS account) with narrowly scoped credentials and **no unrelated host data**, reachable by the Worker over HTTPS (for example via Cloudflare Tunnel or a TLS reverse proxy). Do not run the runner on a personal workstation containing unrelated personal files or broad host credentials.
+You can deploy `workbench-mcp` to your own Cloudflare account in two ways:
+
+1. **One-click wizard (recommended for first-time setup)**: click **Deploy to Cloudflare** above to clone this repository into your GitHub/GitLab account and publish a Worker on `*.workers.dev` — no custom domain required.
+2. **CLI deployment (`cf`)**: clone the repository locally and deploy with `npm run deploy`.
+
+> **How Cloudflare handles `cf` repositories**: because this repository uses `cloudflare.config.ts` and the Cloudflare CLI (`cf`) rather than Wrangler, the **Deploy to Cloudflare** wizard pre-fills `npx cf build` / `npx cf deploy --prebuilt` and **skips setup-page secret prompts** (`.dev.vars.example` is used only for local `cf dev`). Your Worker publishes cleanly on the first run with `/healthz` live (`{"ok":true}`), while `/readyz` returns HTTP `503` (`{"ready":false}`) and all OAuth and MCP endpoints remain locked until you add your runtime secrets after deployment.
+
+### Before you deploy (prerequisites)
+
+Prepare the following items before configuring your Worker (you never need credentials for an unused execution backend):
+
+1. **A Cloudflare account** (a `*.workers.dev` subdomain is enough; custom domains are optional).
+2. **A GitHub App** with **Read and write** repository permissions for **Contents**, **Issues**, and **Pull requests**, installed only on the repositories you plan to connect. Keep its **App ID** (`GITHUB_APP_ID`) and downloaded **private key PEM** (`GITHUB_APP_PRIVATE_KEY`).
+3. **OAuth secrets** (generated locally — keep them out of Git, URLs, and logs):
+   - `OAUTH_SIGNING_KEY`: a long random secret (`openssl rand -hex 32`).
+   - `MCP_OAUTH_PASSWORD_HASH`: an admin password hash (`<= 50000` PBKDF2 iterations for Worker CPU limits):
+     ```sh
+     python3 - <<'EOF'
+     import hashlib, os, base64, getpass
+     pw = getpass.getpass("admin password: ").encode()
+     salt = os.urandom(16)
+     h = hashlib.pbkdf2_hmac("sha256", pw, salt, 10000)
+     print("pbkdf2_sha256:10000:%s:%s" % (base64.b64encode(salt).decode(), base64.b64encode(h).decode()))
+     EOF
+     ```
+4. **An execution environment — choose either**:
+   - **Option A (InstaBox)**: an InstaBox machine with its `INSTABOX_API_KEY` and `INSTABOX_MACHINE_ID`.
+   - **Option B (Local / self-hosted runner)**: a **dedicated non-root execution environment** (such as a dedicated VM, container, or isolated non-root OS account) with narrowly scoped credentials and **no unrelated host data**, reachable by the Worker over HTTPS (for example via Cloudflare Tunnel or a TLS reverse proxy). Do not run the runner on a personal workstation containing unrelated personal files or broad host credentials. Review the [Execution trust boundary](#execution-trust-boundary-local--self-hosted-runner) before enabling Option B.
    - **Required tools on the execution host**: `node` (Node.js 20+), `bash`, `git`, and `python3` (`gh` and `cf` are installed automatically by `init_workspace` when needed).
    - **Supported platforms (Option B)**: Linux and macOS (POSIX environments with `bash` and POSIX absolute paths; native Windows paths are not supported).
-3. A GitHub App with **Read and write** repository permissions for **Contents**, **Issues**, and **Pull requests**, installed only on the target repositories.
+
+## Option 1: Deploy to Cloudflare (wizard)
+
+### 1. Launch and publish the Worker
+
+1. Click the **Deploy to Cloudflare** button in [Quick Start](#quick-start).
+2. Sign in to Cloudflare, authorize your GitHub/GitLab account, and choose a repository name and Worker name (for example `workbench-mcp`). Workers Builds deploys to the Worker name you choose even if it differs from `worker.name` in `cloudflare.config.ts`.
+3. Keep the default build and deploy commands (`npx cf build`, `npx cf deploy --prebuilt`, `npx cf previews deploy`) and click **Create and deploy**.
+4. Confirm the initial deployment is live (and safely locked before configuration):
+   ```sh
+   curl -i https://<your-worker>.<your-subdomain>.workers.dev/healthz
+   # HTTP 200: {"ok":true}
+
+   curl -i https://<your-worker>.<your-subdomain>.workers.dev/readyz
+   # HTTP 503: {"ready":false}
+   ```
+
+### 2. (Option B only) Start your self-hosted runner
+
+Skip this step if you are using InstaBox. See [Starting the local / self-hosted runner](#starting-the-local--self-hosted-runner) below to start `npm run runner` inside a dedicated non-root environment and expose it over HTTPS.
+
+### 3. Add runtime secrets after deployment
+
+In the Cloudflare dashboard, open **Workers & Pages** -> your Worker -> **Settings** -> **Variables and Secrets** -> **Add**, choose type **Secret**, and add:
+
+- **Five mandatory core secrets** (required for every deployment):
+  - `WORKSPACE_DIR` (e.g. `/data/home/workspaces/project-a` for InstaBox, or `/home/runner/workbench/workspaces/project-a` for Option B)
+  - `GITHUB_APP_ID`
+  - `GITHUB_APP_PRIVATE_KEY`
+  - `OAUTH_SIGNING_KEY`
+  - `MCP_OAUTH_PASSWORD_HASH`
+- **Your chosen execution backend's secrets** (only one set is needed):
+  - **Option A (InstaBox)**: `INSTABOX_API_KEY`, `INSTABOX_MACHINE_ID` (optional: `EXECUTION_BACKEND=instabox`, `INSTABOX_API_BASE`).
+  - **Option B (Local / self-hosted runner)**: `RUNNER_URL`, `RUNNER_TOKEN`, `WORKBENCH_HOME` (optional: `EXECUTION_BACKEND=local`).
+- **Your workspace registry** (`WORKSPACES_JSON`): define your real repositories (see [`WORKSPACES_JSON` example](#workspaces_json-example)). Never commit real repository configs to Git.
+- **Optional secrets**: `GITHUB_INSTALLATION_ID` (auto-discovered by repository owner when omitted), `MAIN_HOST` (not needed on `workers.dev`), and `CF_API_TOKEN` / `CF_ACCOUNT_ID` (only for workspaces with `profile.cf = true`).
+
+Save and deploy the secret changes, then re-check `/readyz`:
+
+```sh
+curl -i https://<your-worker>.<your-subdomain>.workers.dev/readyz
+# HTTP 200: {"ready":true}
+```
+
+`/readyz` validates configuration locally without contacting GitHub, waking a backend, or executing commands, and never exposes secret names, values, workspace details, or raw error messages.
+
+### 4. Derive your `workers.dev` endpoint and run your first MCP health check
+
+Each workspace registered in `WORKSPACES_JSON` is pinned by path on `workers.dev`:
+
+```text
+https://<your-worker>.<your-subdomain>.workers.dev/mcp/<workspace-id>
+```
+
+For example, if your Worker URL is `https://workbench-mcp.<your-subdomain>.workers.dev` and `WORKSPACES_JSON` defines `"project-a"`, your connector URL is:
+
+```text
+https://workbench-mcp.<your-subdomain>.workers.dev/mcp/project-a
+```
+
+1. Verify OAuth discovery responds on your Worker:
+   ```sh
+   curl https://<your-worker>.<your-subdomain>.workers.dev/.well-known/oauth-authorization-server
+   curl https://<your-worker>.<your-subdomain>.workers.dev/.well-known/oauth-protected-resource/mcp/project-a
+   ```
+2. Add the `/mcp/<workspace-id>` URL as a remote MCP connector in your MCP client.
+3. Complete the OAuth sign-in prompt using the admin password matching `MCP_OAUTH_PASSWORD_HASH`.
+4. Confirm your client discovers the workspace's tools (`tools/list`).
+5. Run `init_workspace` once to clone the repository and set Git identity on the execution host, then run the read-only `health_check` tool to verify end-to-end GitHub and execution-host connectivity.
+
+## Option 2: Deploy with the CLI (`cf`)
 
 ### 1. Install and run tests
 
@@ -26,6 +120,8 @@ npm test
 ### 2. (Option B only) Start the local / self-hosted runner
 
 Skip this step if you are using InstaBox.
+
+#### Starting the local / self-hosted runner
 
 Create a dedicated workspace directory and an owner-only token file inside your dedicated non-root environment:
 
@@ -48,40 +144,9 @@ cloudflared tunnel --url http://127.0.0.1:8788
 
 Use the resulting HTTPS URL as `RUNNER_URL`, the token from `$HOME/.workbench-runner-token` as `RUNNER_TOKEN`, and the same `$HOME/workbench` path as `WORKBENCH_HOME` in the Worker secrets below.
 
-### 3. Generate the OAuth password hash
+### 3. First deploy (create the Worker)
 
-```sh
-python3 - <<'EOF'
-import hashlib, os, base64, getpass
-pw = getpass.getpass("admin password: ").encode()
-salt = os.urandom(16)
-h = hashlib.pbkdf2_hmac("sha256", pw, salt, 10000)
-print("pbkdf2_sha256:10000:%s:%s" % (base64.b64encode(salt).decode(), base64.b64encode(h).decode()))
-EOF
-```
-
-### 4. Configure Worker secrets
-
-Set each secret by name using `cf workers secrets update <SECRET_NAME> --type secret_text`. Omitting `--text` causes `cf` to prompt interactively with masked input (or read from stdin in non-interactive shells), keeping secret values out of shell history and process arguments:
-
-```sh
-# Set one named secret interactively (prompts securely for the value):
-npx cf workers secrets update WORKSPACE_DIR --type secret_text
-
-# Or redirect a file / multi-line value (such as a GitHub App PEM key):
-npx cf workers secrets update GITHUB_APP_PRIVATE_KEY --type secret_text < path/to/github-app.pem
-```
-
-Repeat `npx cf workers secrets update <SECRET_NAME> --type secret_text` for every secret needed by your deployment (see [Environment configuration](#environment-configuration)):
-
-- **Always required** (enforced by `cloudflare.config.ts` at deploy time): `WORKSPACE_DIR`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `OAUTH_SIGNING_KEY`, `MCP_OAUTH_PASSWORD_HASH`.
-- **Option A (InstaBox)**: `INSTABOX_API_KEY`, `INSTABOX_MACHINE_ID` (plus optional `EXECUTION_BACKEND`, `INSTABOX_API_BASE`).
-- **Option B (Local / self-hosted runner)**: `RUNNER_URL`, `RUNNER_TOKEN`, `WORKBENCH_HOME` (plus optional `EXECUTION_BACKEND` set to `local`).
-- **Optional / feature-specific**: `WORKSPACES_JSON`, `MAIN_HOST`, `GITHUB_INSTALLATION_ID`, and `CF_API_TOKEN` / `CF_ACCOUNT_ID` (only for workspaces with `profile.cf = true`).
-
-`cloudflare.config.ts` enforces only the five universally required secrets at deploy time; optional and backend-specific secrets are preserved across deploys when configured on the Worker and may be omitted when unused. You can verify the configured secret names at any time with `npx cf workers secrets list`.
-
-### 5. Deploy the Worker
+A brand-new Worker must be published before `cf workers secrets update` can attach secrets to it.
 
 Deploy to `*.workers.dev` (path mode `/mcp/<workspace>`):
 
@@ -89,11 +154,13 @@ Deploy to `*.workers.dev` (path mode `/mcp/<workspace>`):
 npm run deploy
 ```
 
-Deploy with custom domains (main host plus one subdomain per workspace):
+Or deploy with custom domains (main host plus one subdomain per workspace):
 
 ```sh
 WORKBENCH_DOMAINS="workbench.example.com,project-a.example.com,project-b.example.com" npm run deploy
 ```
+
+> **Optional one-step CLI deploy with secrets**: if you prefer to upload secrets during the initial deploy from a local, gitignored `.env` or JSON file, run `npx cf deploy --secrets-file path/to/secrets.env` (never commit the secrets file).
 
 To disable the `workers.dev` route after custom-domain cutover:
 
@@ -103,15 +170,45 @@ WORKBENCH_WORKERS_DEV="false" \
 npm run deploy
 ```
 
-### 6. Verify health
+### 4. Configure Worker secrets (initial setup vs. later rotation)
+
+After the Worker exists, set each secret by name using `npx cf workers secrets update <SECRET_NAME> --type secret_text`. Omitting `--text` causes `cf` to prompt interactively with masked input (or read from stdin in non-interactive shells), keeping secret values out of shell history and process arguments:
 
 ```sh
-curl https://workbench.example.com/healthz
-# or on workers.dev:
-curl https://workbench-mcp.<your-subdomain>.workers.dev/healthz
+# Set one named secret interactively (prompts securely for the value):
+npx cf workers secrets update WORKSPACE_DIR --type secret_text
+
+# Or redirect a file / multi-line value (such as a GitHub App PEM key):
+npx cf workers secrets update GITHUB_APP_PRIVATE_KEY --type secret_text < path/to/github-app.pem
 ```
 
-Both the Worker `/healthz` and local runner `/healthz` endpoints return minimal liveness (`{"ok":true}`) without exposing registered workspaces, paths, or internal diagnostics. Detailed workspace status is available only through authenticated MCP tools.
+Repeat for the five core secrets (`WORKSPACE_DIR`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `OAUTH_SIGNING_KEY`, `MCP_OAUTH_PASSWORD_HASH`), your selected backend's secrets, and any optional secrets (`WORKSPACES_JSON`, `MAIN_HOST`, `GITHUB_INSTALLATION_ID`, `CF_API_TOKEN`, `CF_ACCOUNT_ID`). You can verify configured secret names at any time with `npx cf workers secrets list`.
+
+- **Subsequent redeploys (`npm run deploy`)**: `cf deploy` preserves existing remote Worker secrets (`keepSecrets: true`), so you do not need to re-upload secrets when deploying code updates.
+- **Later secret rotation**: update only the rotated secret with `npx cf workers secrets update <SECRET_NAME> --type secret_text` (or in the Cloudflare dashboard) without re-sending other secrets.
+
+### 5. Verify liveness and readiness
+
+```sh
+curl https://workbench-mcp.<your-subdomain>.workers.dev/healthz
+# {"ok":true}
+
+curl https://workbench-mcp.<your-subdomain>.workers.dev/readyz
+# {"ready":true}
+```
+
+Both `/healthz` (`{"ok":true}`) and `/readyz` (`{"ready":true}` or HTTP `503` `{"ready":false}`) return minimal responses without exposing registered workspaces, secret names, paths, or internal diagnostics. Detailed workspace status is available only through authenticated MCP tools.
+
+## Troubleshooting missing configuration
+
+| Symptom | Likely cause | What to check / fix |
+| --- | --- | --- |
+| `GET /readyz` returns HTTP `503` `{"ready":false}` | One or more required core secrets or selected-backend secrets are missing or malformed. | Verify all 5 core secrets (`WORKSPACE_DIR`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `OAUTH_SIGNING_KEY`, `MCP_OAUTH_PASSWORD_HASH`) and the secrets for your chosen backend (`INSTABOX_API_KEY` + `INSTABOX_MACHINE_ID`, or `RUNNER_URL` + `RUNNER_TOKEN`). Check that `WORKSPACE_DIR` is a normalized absolute path, `MCP_OAUTH_PASSWORD_HASH` uses `<= 50000` iterations, `GITHUB_APP_PRIVATE_KEY` is a valid PEM, and `RUNNER_URL` starts with `http://` or `https://`. |
+| OAuth (`/oauth/register`, `/oauth/authorize`, `/oauth/approve`, `/oauth/token`) or `/mcp/<workspace>` returns HTTP `503` | The Worker is not ready (`GET /readyz` is `503`). Protected operations fail closed even if a client holds a previously issued token. | Complete runtime secret setup and confirm `GET /readyz` returns HTTP `200` `{"ready":true}`. |
+| `POST /mcp/<workspace>` or `/.well-known/oauth-protected-resource/mcp/<workspace>` returns HTTP `404` | The `<workspace>` ID in the URL does not match a key in `WORKSPACES_JSON` (or you called `/mcp` without `/<workspace>` on `*.workers.dev`). | Check the workspace keys in `WORKSPACES_JSON` (lowercase alphanumeric/hyphens) and use `https://<worker>.<subdomain>.workers.dev/mcp/<workspace-id>`. |
+| `GET /healthz` returns HTTP `500` `{"error":"server_error"}` | `WORKSPACES_JSON`, `MAIN_HOST`, or `WORKBENCH_HOME` is syntactically invalid. | Validate `WORKSPACES_JSON` with `jq .`, ensure `MAIN_HOST` is a bare hostname (no `https://` or path), and ensure `WORKBENCH_HOME` is an absolute path without `..`. |
+| Tool call fails with `workspace <id> is not configured yet` | The workspace entry has `repoOwner: null` / `repoName: null` (for example the built-in `project-b` placeholder). | Set `repoOwner` and `repoName` in `WORKSPACES_JSON` and install your GitHub App on that repository. |
+| Tool call fails with GitHub installation or auth error | GitHub App is not installed on the target repository owner, or `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` do not match. | Install the GitHub App on the target repository with Read & write permissions for Contents, Issues, and Pull requests, and verify `GITHUB_APP_ID` matches the key's App. |
 
 ## Execution trust boundary (Local / self-hosted runner)
 
@@ -139,25 +236,25 @@ The local/self-hosted runner (`runner/server.mjs`) is a **privileged, trusted si
 
 ### Worker runtime secrets
 
-| Secret | Required | Description |
+| Secret | Required at runtime | Description |
 | --- | --- | --- |
-| `WORKSPACES_JSON` | Optional | JSON map of workspaces (see example below). Falls back to built-in `project-a` / `project-b` examples when unset; fails closed on invalid JSON or missing required fields. |
-| `MAIN_HOST` | Optional | Bare main hostname (e.g. `workbench.example.com`). Derived from the request `Host` when unset. |
+| `WORKSPACE_DIR` | Yes (core) | Default fallback working directory on the execution host (normalized absolute POSIX path, e.g. `/data/home/workspaces/project-a` or `/home/runner/workbench/workspaces/project-a`). |
+| `GITHUB_APP_ID` | Yes (core) | GitHub App ID. |
+| `GITHUB_APP_PRIVATE_KEY` | Yes (core) | GitHub App private key PEM (PKCS#1, PKCS#8, `\n`-escaped, or base64-encoded PEM). |
+| `OAUTH_SIGNING_KEY` | Yes (core) | Long random HMAC secret for signing OAuth tokens. Rotate to revoke all sessions. |
+| `MCP_OAUTH_PASSWORD_HASH` | Yes (core) | Admin password hash (`pbkdf2_sha256:10000:<salt_b64>:<hash_b64>`, `<= 50000` iterations). |
 | `EXECUTION_BACKEND` | Optional | Execution backend: `instabox` or `local`. Auto-detects `instabox` when InstaBox secrets are set, or `local` when only `RUNNER_URL` is set; fails closed on invalid values. |
+| `INSTABOX_API_KEY` | Conditional (`instabox`) | InstaBox API key (required only when using the `instabox` backend). |
+| `INSTABOX_MACHINE_ID` | Conditional (`instabox`) | Target InstaBox machine ID (required only when using the `instabox` backend). |
+| `INSTABOX_API_BASE` | Optional (`instabox`) | InstaBox API base URL override (defaults to `https://api.instabox.sh`). |
+| `RUNNER_URL` | Conditional (`local`) | Base URL of the local / self-hosted runner (required only when using the `local` backend, e.g. `https://runner.example.com`). |
+| `RUNNER_TOKEN` | Conditional (`local`) | Bearer token matching the runner's `RUNNER_TOKEN_FILE` or `RUNNER_TOKEN` (required only when using the `local` backend). |
 | `WORKBENCH_HOME` | Optional | Base directory on the execution host (defaults to `/data/home`). Workspace clones default to `<WORKBENCH_HOME>/workspaces/<id>`. |
-| `INSTABOX_API_KEY` | Conditional | InstaBox API key (required for `instabox` backend). |
-| `INSTABOX_MACHINE_ID` | Conditional | Target InstaBox machine ID (required for `instabox` backend). |
-| `INSTABOX_API_BASE` | Optional | InstaBox API base URL override (defaults to `https://api.instabox.sh`). |
-| `RUNNER_URL` | Conditional | Base URL of the local / self-hosted runner (required for `local` backend, e.g. `https://runner.example.com`). |
-| `RUNNER_TOKEN` | Conditional | Bearer token matching the runner's `RUNNER_TOKEN_FILE` or `RUNNER_TOKEN` (required for `local` backend). |
-| `WORKSPACE_DIR` | Yes | Default fallback working directory on the machine (e.g. `/data/home/workspaces/project-a` or `/home/runner/workbench/workspaces/project-a`). |
-| `GITHUB_APP_ID` | Yes | GitHub App ID. |
-| `GITHUB_APP_PRIVATE_KEY` | Yes | GitHub App private key PEM (PKCS#1, PKCS#8, `\n`-escaped, or base64-encoded PEM). |
+| `WORKSPACES_JSON` | Optional | JSON map of workspaces (see example below). Falls back to built-in `project-a` / `project-b` examples when unset; fails closed on invalid JSON or missing required fields. |
+| `MAIN_HOST` | Optional | Bare main hostname (e.g. `workbench.example.com`). Derived from the request `Host` when unset; not needed on `*.workers.dev`. |
 | `GITHUB_INSTALLATION_ID` | Optional | GitHub App installation ID (auto-discovered by repository owner when omitted). |
-| `OAUTH_SIGNING_KEY` | Yes | Long random HMAC secret for signing OAuth tokens. Rotate to revoke all sessions. |
-| `MCP_OAUTH_PASSWORD_HASH` | Yes | Admin password hash (`pbkdf2_sha256:10000:<salt_b64>:<hash_b64>`). |
-| `CF_API_TOKEN` | Conditional | Scoped Cloudflare API token, required only when a workspace sets `profile.cf = true`. |
-| `CF_ACCOUNT_ID` | Conditional | Cloudflare account ID for workspaces with `profile.cf = true`. |
+| `CF_API_TOKEN` | Conditional (`profile.cf`) | Scoped Cloudflare API token, required only when a workspace sets `profile.cf = true`. |
+| `CF_ACCOUNT_ID` | Conditional (`profile.cf`) | Cloudflare account ID for workspaces with `profile.cf = true`. |
 
 ### `WORKSPACES_JSON` example
 
@@ -216,17 +313,17 @@ cp .dev.vars.example .dev.vars
 npm run dev
 ```
 
-For end-to-end local testing without InstaBox, run `npm run runner` in a dedicated non-root environment or temporary directory (`RUNNER_ROOT=$(mktemp -d)`) and set `EXECUTION_BACKEND=local`, `RUNNER_URL=http://127.0.0.1:8788`, `WORKBENCH_HOME`, and `RUNNER_TOKEN` in `.dev.vars`.
+For end-to-end local testing without InstaBox, run `npm run runner` in a dedicated non-root environment or temporary directory (`RUNNER_ROOT=$(mktemp -d)`) and set `EXECUTION_BACKEND=local`, `RUNNER_URL=http://127.0.0.1:8788`, `WORKBENCH_HOME`, and `RUNNER_TOKEN` in `.dev.vars` (along with the five core secrets).
 
 ## Adding connectors
 
-- **Multiple workspaces in Gemini web app**: configure custom subdomains and add one connector per workspace using host mode:
-  - `https://project-a.example.com/mcp`
-  - `https://project-b.example.com/mcp`
 - **Single workspace or `workers.dev` / path-capable MCP clients**: add connectors using path mode:
   - `https://workbench-mcp.<your-subdomain>.workers.dev/mcp/project-a`
   - `https://workbench.example.com/mcp/project-a`
-- Approve the OAuth prompt with your admin password, then invoke `init_workspace` once in each new workspace to clone the repository and configure Git identity on the machine.
+- **Multiple workspaces with custom subdomains (host mode)**: configure custom subdomains and add one connector per workspace:
+  - `https://project-a.example.com/mcp`
+  - `https://project-b.example.com/mcp`
+- Approve the OAuth prompt with your admin password, then invoke `init_workspace` once in each new workspace to clone the repository and configure Git identity on the execution host.
 
 ## Adding a workspace
 
