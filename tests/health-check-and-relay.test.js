@@ -322,21 +322,42 @@ test("generated health_check script runs end-to-end against isolated determinist
   assert.doesNotMatch(cmd, /\bgh\s+api\b[^\n'"]*(?:\s-(?:X|f|F)\b|--(?:method|field|raw-field|input)\b)/);
   const script = extractHeredocPython(cmd);
 
+  // Resolve the real interpreter before replacing HOME. Version-manager
+  // shims (e.g. asdf in Workers Builds) may need the caller's environment.
+  const python = spawnSync("python3", ["-c", "import sys; print(sys.executable)"], {
+    encoding: "utf8",
+  });
+  assert.equal(python.status, 0, `failed to resolve Python interpreter:\n${python.stderr}`);
+  const pythonExecutable = python.stdout.trim();
+  assert.ok(pythonExecutable.startsWith("/"), "expected an absolute Python executable");
+
   const tmp = mkdtempSync(join(tmpdir(), "wb-hc-fixture-"));
   try {
     const repoDir = join(tmp, "repo");
     const binDir = join(tmp, "bin");
     const homeDir = join(tmp, "home");
+    const shimDir = join(tmp, "shims");
     const eventLogPath = join(tmp, "events.jsonl");
     mkdirSync(join(repoDir, "src"), { recursive: true });
     mkdirSync(binDir, { recursive: true });
     mkdirSync(homeDir, { recursive: true });
+    mkdirSync(shimDir, { recursive: true });
+
+    // Simulate an unavailable HOME-dependent shim. Both the generated script
+    // and the fake gh subprocess must use the pinned interpreter instead.
+    const shimPath = join(shimDir, "python3");
+    writeFileSync(shimPath, "#!/bin/sh\necho 'Python shim unavailable in fixture HOME' >&2\nexit 127\n");
+    chmodSync(shimPath, 0o755);
+    const pythonPath = join(binDir, "python3");
+    writeFileSync(pythonPath, '#!/bin/sh\nexec "$FIXTURE_PYTHON" "$@"\n');
+    chmodSync(pythonPath, 0o755);
 
     // Minimal isolated environment so caller Git variables (e.g. GIT_INDEX_FILE
     // or GIT_DIR exported by a pre-commit hook) and user/system Git configs
     // cannot leak into the fixture repository or the Python subprocesses.
     const minimalEnv = {
-      PATH: `${binDir}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
+      PATH: `${binDir}:${shimDir}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
+      FIXTURE_PYTHON: pythonExecutable,
       HOME: homeDir,
       XDG_CONFIG_HOME: join(homeDir, ".config"),
       TMPDIR: tmp,
