@@ -39,7 +39,10 @@ You can deploy `workbench-mcp` to your own Cloudflare account in two ways:
 Prepare the following items before configuring your Worker (you never need credentials for an unused execution backend):
 
 1. **A Cloudflare account** (a `*.workers.dev` subdomain is enough; custom domains are optional).
-2. **A GitHub App** with **Read and write** repository permissions for **Contents**, **Issues**, and **Pull requests**, installed only on the repositories you plan to connect. Keep its **App ID** (`GITHUB_APP_ID`) and downloaded **private key PEM** (`GITHUB_APP_PRIVATE_KEY`).
+2. **A GitHub App** with **Read and write** repository permissions for **Contents**, **Issues**, and **Pull requests**, installed only on the repositories you plan to connect.
+   - Set `GITHUB_APP_ID` to the positive numeric **App ID** or the **Client ID** from the same GitHub App registration. Either identifies the App when the Worker [signs a JWT](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app). Use that App's downloaded private key PEM for `GITHUB_APP_PRIVATE_KEY`.
+   - **Omit `GITHUB_INSTALLATION_ID` by default.** When the Worker needs a new GitHub token, it looks up the installation for the repository owner. If you specify an **Installation ID**, use the positive integer identifying that installation. Neither the App ID nor the Client ID belongs here.
+   - Leave **Request user authorization (OAuth) during installation** unchecked for Workbench. The Worker acts as the App installation. That option asks GitHub users to authorize the App to act on their behalf. MCP clients sign in separately through Workbench OAuth.
 3. **OAuth secrets** (generated locally — keep them out of Git, URLs, and logs):
    - `OAUTH_SIGNING_KEY`: a long random secret (`openssl rand -hex 32`).
    - `MCP_OAUTH_PASSWORD_HASH`: an admin password hash (`pbkdf2_sha256`, `1000`–`50000` iterations, `>= 16`-byte salt, `32`-byte SHA-256 verifier, standard padded Base64):
@@ -86,7 +89,7 @@ In the Cloudflare dashboard, open **Workers & Pages** -> your Worker -> **Settin
 
 - **Five mandatory core secrets** (required for every deployment):
   - `WORKSPACE_DIR` (e.g. `/data/home/workspaces/project-a` for InstaBox, or `/home/runner/workbench/workspaces/project-a` for Option B)
-  - `GITHUB_APP_ID`
+  - `GITHUB_APP_ID` (App ID or Client ID)
   - `GITHUB_APP_PRIVATE_KEY`
   - `OAUTH_SIGNING_KEY`
   - `MCP_OAUTH_PASSWORD_HASH`
@@ -94,7 +97,7 @@ In the Cloudflare dashboard, open **Workers & Pages** -> your Worker -> **Settin
   - **Option A (InstaBox)**: `INSTABOX_API_KEY`, `INSTABOX_MACHINE_ID` (optional: `EXECUTION_BACKEND=instabox`, `INSTABOX_API_BASE`).
   - **Option B (Local / self-hosted runner)**: `RUNNER_URL`, `RUNNER_TOKEN`, `WORKBENCH_HOME`. We recommend setting `EXECUTION_BACKEND=local` explicitly and leaving `INSTABOX_*` unset to prevent accidental selection of InstaBox.
 - **Your workspace registry** (`WORKSPACES_JSON`): define your real repositories (see [`WORKSPACES_JSON` example](#workspaces_json-example)). Never commit real repository configs to Git.
-- **Optional secrets**: `GITHUB_INSTALLATION_ID` (auto-discovered by repository owner when omitted), `MAIN_HOST` (not needed on `workers.dev`), and `CF_API_TOKEN` / `CF_ACCOUNT_ID` (only for workspaces with `profile.cf = true`).
+- **Optional secrets**: `GITHUB_INSTALLATION_ID` (skip for automatic discovery, or use a verified numeric installation ID), `MAIN_HOST` (not needed on `workers.dev`), and `CF_API_TOKEN` / `CF_ACCOUNT_ID` (only for workspaces with `profile.cf = true`).
 
 Save and deploy the secret changes, then re-check `/readyz`:
 
@@ -203,7 +206,7 @@ npx cf workers secrets update WORKSPACE_DIR --type secret_text
 npx cf workers secrets update GITHUB_APP_PRIVATE_KEY --type secret_text < path/to/github-app.pem
 ```
 
-Repeat for the five core secrets (`WORKSPACE_DIR`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `OAUTH_SIGNING_KEY`, `MCP_OAUTH_PASSWORD_HASH`), your selected backend's secrets, and any optional secrets (`WORKSPACES_JSON`, `MAIN_HOST`, `GITHUB_INSTALLATION_ID`, `CF_API_TOKEN`, `CF_ACCOUNT_ID`). You can verify configured secret names at any time with `npx cf workers secrets list`.
+Repeat for the five core secrets (`WORKSPACE_DIR`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `OAUTH_SIGNING_KEY`, `MCP_OAUTH_PASSWORD_HASH`), your selected backend's secrets, and only the optional secrets you need (`WORKSPACES_JSON`, `MAIN_HOST`, `GITHUB_INSTALLATION_ID`, `CF_API_TOKEN`, `CF_ACCOUNT_ID`). Skip `GITHUB_INSTALLATION_ID` for automatic discovery. You can verify configured secret names at any time with `npx cf workers secrets list`.
 
 - **Subsequent redeploys (`npm run deploy`)**: `cf deploy` preserves existing remote Worker secrets (`keepSecrets: true`), so you do not need to re-upload secrets when deploying code updates.
 - **Later secret rotation**: update only the rotated secret with `npx cf workers secrets update <SECRET_NAME> --type secret_text` (or in the Cloudflare dashboard) without re-sending other secrets.
@@ -247,7 +250,9 @@ Use a single JSON object mapping binding names to their exact string values. Inc
 - Exit **1** prints field names and fixed categories only, for example `[{"field":"MCP_OAUTH_PASSWORD_HASH","category":"invalid_hash"}]`. Use the table above and rerun after correcting the indicated settings locally.
 - Exit **2** indicates invalid input or a failed check. Do not share the input or raw validator errors. If the exact local configuration is unavailable or passes while the Worker fails, binding names and HTTP status alone cannot identify the field. Request an authorized private check of the effective bindings for the affected version.
 
-For example, the previous password verifier could accept a 15-byte salt. The documented generator uses 16 bytes. If the hash is rejected, use the [password hash instructions](#before-you-deploy-prerequisites) with the same admin password to replace only that hash. Keep `OAUTH_SIGNING_KEY` **byte-for-byte identical**, including any leading or trailing whitespace. Changing it revokes existing sessions.
+A Client ID in `GITHUB_INSTALLATION_ID` blocks readiness, OAuth refresh and MCP requests. Remove only that optional setting to restore automatic discovery. Keep the existing `GITHUB_APP_ID`, App private key and OAuth signing key unchanged. A successful `/readyz` check verifies the configuration format. The first tool call that needs a new GitHub token exercises discovery.
+
+The previous password verifier could accept a 15-byte salt. The documented generator uses 16 bytes. If the hash is rejected, use the [password hash instructions](#before-you-deploy-prerequisites) with the same admin password to replace only that hash. Keep `OAUTH_SIGNING_KEY` **byte-for-byte identical**, including any leading or trailing whitespace. Changing it revokes existing sessions.
 
 After an authorized correction, check `/readyz` for 200, then use an existing connector to refresh, list tools and call `health_check` on the intended workspace. An expired or revoked token can still require a new login.
 
@@ -293,7 +298,7 @@ The local/self-hosted runner (`runner/server.mjs`) is a **privileged, trusted si
 | `WORKBENCH_HOME` | Optional | Base directory on the execution host (defaults to `/data/home`). Workspace clones default to `<WORKBENCH_HOME>/workspaces/<id>`. |
 | `WORKSPACES_JSON` | Optional | JSON map of workspaces (see example below). Falls back to built-in `project-a` / `project-b` examples when unset; fails closed on invalid JSON or missing required fields. |
 | `MAIN_HOST` | Optional | Bare main hostname (e.g. `workbench.example.com`). Derived from the request `Host` when unset; not needed on `*.workers.dev`. |
-| `GITHUB_INSTALLATION_ID` | Optional | Positive numeric GitHub App installation ID (auto-discovered by repository owner when omitted). |
+| `GITHUB_INSTALLATION_ID` | Optional | Omit for automatic discovery by repository owner. If set, use the positive numeric ID of the installation, distinct from the App ID and Client ID. |
 | `CF_API_TOKEN` | Conditional (`profile.cf`) | Scoped Cloudflare API token, required only when a workspace sets `profile.cf = true`. |
 | `CF_ACCOUNT_ID` | Conditional (`profile.cf`) | Cloudflare account ID for workspaces with `profile.cf = true`. |
 

@@ -10,7 +10,8 @@
 WORKSPACE_DIR=/data/home/workspaces/project-a
 
 # GitHub App (installed only on your target workspace repos)
-GITHUB_APP_ID=000000
+# Use the numeric App ID or the Client ID of the App that owns the private key.
+GITHUB_APP_ID=123456
 GITHUB_APP_PRIVATE_KEY=replace-with-github-app-private-key-pem
 
 # OAuth 2.1 (single-operator admin password model)
@@ -51,8 +52,9 @@ INSTABOX_MACHINE_ID=replace-with-your-instabox-machine-id
 # In local mode, point this to a dedicated non-root directory matching RUNNER_ROOT.
 # WORKBENCH_HOME=/home/runner/workbench
 
-# GitHub App installation ID (auto-discovered by repository owner when omitted)
-# GITHUB_INSTALLATION_ID=00000000
+# Leave commented for automatic discovery by repository owner.
+# Only a positive numeric installation ID belongs here, never the App ID or Client ID.
+# GITHUB_INSTALLATION_ID=12345678
 
 # Cloudflare cf tool (only needed for workspaces with profile.cf = true)
 # CF_API_TOKEN=replace-with-scoped-cloudflare-api-token
