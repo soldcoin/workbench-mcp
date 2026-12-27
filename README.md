@@ -8,12 +8,31 @@ All workspace definitions, governance terms, execution backend settings, and hos
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/soldcoin/workbench-mcp)
 
+### Copy to Agent
+
+Use GitHub's copy button on the block below and paste the prompt into your AI assistant. You can start before deployment or pick up where you left off.
+
+```text
+Help me connect one GitHub repository to my MCP client with workbench-mcp.
+Guide me in my language, one step at a time. First ask whether my
+Cloudflare Worker is already deployed. Use docs/agent-setup.md from the
+workbench-mcp checkout, or read the public guide here.
+https://raw.githubusercontent.com/soldcoin/workbench-mcp/master/docs/agent-setup.md
+If you cannot access it, ask me to attach the guide. Use placeholders.
+Never ask for or read secrets. Let me enter them privately.
+Ask before making changes. Verify the connection with health_check.
+```
+
+[View the guide your agent will use](docs/agent-setup.md). Keep passwords and keys out of chat.
+
+### Choose a deployment method
+
 You can deploy `workbench-mcp` to your own Cloudflare account in two ways:
 
 1. **One-click wizard (recommended for first-time setup)**: click **Deploy to Cloudflare** above to clone this repository into your GitHub/GitLab account and publish a Worker on `*.workers.dev` — no custom domain required.
 2. **CLI deployment (`cf`)**: clone the repository locally and deploy with `npm run deploy`.
 
-> **How Cloudflare handles `cf` repositories**: because this repository uses `cloudflare.config.ts` and the Cloudflare CLI (`cf`) rather than Wrangler, the **Deploy to Cloudflare** wizard pre-fills `npx cf build` / `npx cf deploy --prebuilt` and **skips setup-page secret prompts** (`.dev.vars.example` is used only for local `cf dev`). Your Worker publishes cleanly on the first run with `/healthz` live (`{"ok":true}`), while `/readyz` returns HTTP `503` (`{"ready":false}`) and all OAuth and MCP endpoints remain locked until you add your runtime secrets after deployment.
+> The wizard may show secret fields from the template. Enter secrets only in Cloudflare's secret fields and leave unused backend credentials out. You can also [add runtime secrets after deployment](#3-add-runtime-secrets-after-deployment). Check both `/healthz` and `/readyz` after publication. Protected OAuth and MCP operations remain locked until the runtime configuration passes validation.
 
 ### Before you deploy (prerequisites)
 
@@ -46,7 +65,7 @@ Prepare the following items before configuring your Worker (you never need crede
 1. Click the **Deploy to Cloudflare** button in [Quick Start](#quick-start).
 2. Sign in to Cloudflare, authorize your GitHub/GitLab account, and choose a repository name and Worker name (for example `workbench-mcp`). Workers Builds deploys to the Worker name you choose even if it differs from `worker.name` in `cloudflare.config.ts`.
 3. Keep the default build and deploy commands (`npx cf build`, `npx cf deploy --prebuilt`, `npx cf previews deploy`) and click **Create and deploy**.
-4. Confirm the initial deployment is live (and safely locked before configuration):
+4. Check that the production `workers.dev` URL is enabled. A live Worker with no runtime secrets should return the following responses. If you already configured the Worker, `/readyz` may return HTTP 200 with `{"ready":true}`.
    ```sh
    curl -i https://<your-worker>.<your-subdomain>.workers.dev/healthz
    # HTTP 200: {"ok":true}
@@ -54,6 +73,8 @@ Prepare the following items before configuring your Worker (you never need crede
    curl -i https://<your-worker>.<your-subdomain>.workers.dev/readyz
    # HTTP 503: {"ready":false}
    ```
+
+   If Cloudflare instead reports HTTP 500 with error 1101, check the Worker exception in the dashboard before continuing. See [issue #17](https://github.com/soldcoin/workbench-mcp/issues/17) for the reported first-run failure.
 
 ### 2. (Option B only) Start your self-hosted runner
 

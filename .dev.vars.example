@@ -1,8 +1,8 @@
 # Template for local development (`cp .dev.vars.example .dev.vars && npm run dev`).
-# For `cf` projects, the Deploy to Cloudflare wizard does NOT read this file to
-# prompt for secrets during setup; configure secrets in the Cloudflare dashboard
-# or with `npx cf workers secrets update <NAME> --type secret_text` after initial
-# publication (or pass `--secrets-file` to `cf deploy` on CLI deploys).
+# The Deploy to Cloudflare wizard may display template secret fields.
+# After publication, configure runtime secrets in the Cloudflare dashboard
+# or with `npx cf workers secrets update <NAME> --type secret_text`.
+# CLI deployments can also pass `--secrets-file` to `cf deploy`.
 # Placeholder values only -- never commit real credentials or personal workspace configs.
 
 # --- Core runtime secrets (all five are mandatory at runtime) ---
