@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { generateKeyPairSync, pbkdf2Sync } from "node:crypto";
+import { createHmac, generateKeyPairSync, pbkdf2Sync } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { handleRequest } from "../src/index.js";
 import {
@@ -1320,5 +1320,181 @@ test("source and bundled Worker match across both backends and all three routing
     await new Promise((resolve) => instaboxServer.close(resolve));
     fs.rmSync(buildTmp, { recursive: true, force: true });
     fs.rmSync(runnerRoot, { recursive: true, force: true });
+  }
+});
+
+function diagnoseInput(input, expectedStatus, args = []) {
+  const result = spawnSync(process.execPath, ["scripts/check-readiness.mjs", ...args], {
+    cwd: REPO_ROOT,
+    input,
+    encoding: "utf8",
+  });
+  assert.equal(result.status, expectedStatus);
+  assert.equal(result.stderr, "");
+  return JSON.parse(result.stdout);
+}
+
+test("offline readiness check emits only fixed field and category pairs, even for malformed input", () => {
+  for (const input of ["", Buffer.from([0xff]), '{"secret-canary":', "null", "[]", '"secret-canary"']) {
+    assert.deepEqual(diagnoseInput(input, 2), [{ field: "INPUT", category: "invalid_input" }]);
+  }
+  const canary = "private-canary";
+  assert.deepEqual(diagnoseInput(JSON.stringify(INSTABOX_ENV), 2, [canary]), [
+    { field: "INPUT", category: "invalid_input" },
+  ]);
+  assert.deepEqual(diagnoseInput(JSON.stringify({
+    ...INSTABOX_ENV, WORKSPACES_JSON: { [canary]: {} }, EXECUTION_BACKEND: 123,
+  }), 1), [
+    { field: "WORKSPACES_JSON", category: "invalid_type" },
+    { field: "EXECUTION_BACKEND", category: "invalid_type" },
+  ]);
+  const env = {
+    ...INSTABOX_ENV,
+    [canary]: canary,
+    WORKSPACES_JSON: JSON.stringify({ [canary]: {} }),
+    MAIN_HOST: "https://" + canary,
+    GITHUB_APP_PRIVATE_KEY: TEST_PEM_PKCS8.replaceAll("PRIVATE KEY", "CANARY KEY"),
+    EXECUTION_BACKEND: canary,
+  };
+  assert.deepEqual(diagnoseInput(JSON.stringify(env), 1), [
+    { field: "WORKSPACES_JSON", category: "invalid" },
+    { field: "MAIN_HOST", category: "invalid" },
+    { field: "GITHUB_APP_PRIVATE_KEY", category: "key_import_failed" },
+    { field: "EXECUTION_BACKEND", category: "invalid" },
+  ]);
+});
+
+test("offline readiness distinguishes rejected controls from missing or defaulted settings", async () => {
+  const optional = ["WORKBENCH_HOME", "MAIN_HOST", "GITHUB_INSTALLATION_ID", "INSTABOX_API_BASE"];
+  for (const value of [undefined, "   ", "\n", "\r\n", "\t", " \t "]) {
+    const env = { ...INSTABOX_ENV, ...Object.fromEntries(optional.map((field) => [field, value])) };
+    const accepted = value === undefined || value === "   ";
+    assert.equal((await validateRuntimeConfig(env)).ready, accepted);
+    const expected = accepted ? [] : optional.map((field) => ({ field, category: "invalid" }));
+    assert.deepEqual(diagnoseInput(JSON.stringify(env), accepted ? 0 : 1), expected);
+  }
+
+  // The registry defaults on whitespace. Both key importers treat a blank
+  // string as missing, but the path, ID, hash and backend checks reject controls.
+  const box = {
+    ...INSTABOX_ENV, WORKSPACES_JSON: "\n", WORKSPACE_DIR: "\t", GITHUB_APP_ID: "\r",
+    GITHUB_APP_PRIVATE_KEY: "\n", OAUTH_SIGNING_KEY: "\t", MCP_OAUTH_PASSWORD_HASH: "\n",
+    INSTABOX_API_KEY: "\t", INSTABOX_MACHINE_ID: "\n",
+  };
+  assert.deepEqual(diagnoseInput(JSON.stringify(box), 1), [
+    { field: "WORKSPACE_DIR", category: "invalid" },
+    { field: "GITHUB_APP_ID", category: "invalid" },
+    { field: "GITHUB_APP_PRIVATE_KEY", category: "missing" },
+    { field: "OAUTH_SIGNING_KEY", category: "missing" },
+    { field: "MCP_OAUTH_PASSWORD_HASH", category: "invalid_hash" },
+    { field: "INSTABOX_API_KEY", category: "invalid" },
+    { field: "INSTABOX_MACHINE_ID", category: "invalid" },
+  ]);
+  const local = { ...LOCAL_ENV, RUNNER_URL: "\n", RUNNER_TOKEN: "\t" };
+  assert.deepEqual(diagnoseInput(JSON.stringify(local), 1), [
+    { field: "RUNNER_URL", category: "invalid" },
+    { field: "RUNNER_TOKEN", category: "invalid" },
+  ]);
+  assert.deepEqual(diagnoseInput(JSON.stringify({ ...LOCAL_ENV, EXECUTION_BACKEND: "\n" }), 1), [
+    { field: "EXECUTION_BACKEND", category: "invalid" },
+  ]);
+});
+
+test("offline readiness check follows the selected backend and isolates configuration errors", () => {
+  for (const env of [INSTABOX_ENV, { ...LOCAL_ENV, INSTABOX_API_KEY: "unused value" }]) {
+    assert.deepEqual(diagnoseInput(JSON.stringify(env), 0), []);
+  }
+  const local = {
+    ...LOCAL_ENV, EXECUTION_BACKEND: undefined, WORKBENCH_HOME: "relative",
+    WORKSPACE_DIR: "/", GITHUB_APP_ID: 123456, GITHUB_INSTALLATION_ID: "0",
+    RUNNER_URL: "https://runner.example.com/?private", RUNNER_TOKEN: undefined,
+  };
+  assert.deepEqual(diagnoseInput(JSON.stringify(local), 1), [
+    { field: "WORKBENCH_HOME", category: "invalid" },
+    { field: "WORKSPACE_DIR", category: "invalid" },
+    { field: "GITHUB_APP_ID", category: "invalid_type" },
+    { field: "GITHUB_INSTALLATION_ID", category: "invalid" },
+    { field: "RUNNER_URL", category: "invalid" },
+    { field: "RUNNER_TOKEN", category: "missing" },
+  ]);
+  const box = {
+    ...INSTABOX_ENV, OAUTH_SIGNING_KEY: " ", INSTABOX_API_KEY: "bad header",
+    INSTABOX_MACHINE_ID: "a/b", INSTABOX_API_BASE: "bad-url",
+    MCP_OAUTH_PASSWORD_HASH: makePasswordHash(TEST_ADMIN_PASSWORD, { saltBytes: 15 }),
+  };
+  assert.deepEqual(diagnoseInput(JSON.stringify(box), 1), [
+    { field: "OAUTH_SIGNING_KEY", category: "missing" },
+    { field: "MCP_OAUTH_PASSWORD_HASH", category: "invalid_hash" },
+    { field: "INSTABOX_API_KEY", category: "invalid" },
+    { field: "INSTABOX_MACHINE_ID", category: "invalid" },
+    { field: "INSTABOX_API_BASE", category: "invalid" },
+  ]);
+});
+
+// Independently reproduce the 36d259d wire format. Using today's signBlob
+// here would let a symmetric change to signing and verification go unnoticed.
+function legacyToken(key, typ, claims = {}) {
+  const body = Buffer.from(JSON.stringify({
+    typ, scope: "mcp", jti: "fixture", exp: Math.floor(Date.now() / 1000) + 3600, ...claims,
+  })).toString("base64url");
+  return body + "." + createHmac("sha256", Buffer.from(key, "utf8")).update(body).digest("base64url");
+}
+
+test("legacy access and refresh tokens survive a configuration repair with unchanged key bytes", async () => {
+  const key = "  synthetic signing key with edge whitespace\n";
+  const oldHash = makePasswordHash(TEST_ADMIN_PASSWORD, { saltBytes: 15 });
+  for (const backend of [INSTABOX_ENV, LOCAL_ENV]) {
+    for (const origin of [WORKERS_DEV_ORIGIN, CUSTOM_MAIN_ORIGIN, CUSTOM_HOST_ORIGIN]) {
+      const resource = origin + (origin === CUSTOM_HOST_ORIGIN ? "/mcp" : "/mcp/project-a");
+      const env = {
+        ...backend,
+        OAUTH_SIGNING_KEY: key,
+        MAIN_HOST: origin === WORKERS_DEV_ORIGIN ? undefined : "workbench.example.com",
+        GITHUB_INSTALLATION_ID: "1234567",
+        GITHUB_APP_PRIVATE_KEY: backend === LOCAL_ENV ? btoa(TEST_PEM_PKCS8) : TEST_PEM_PKCS1,
+      };
+      const claims = { resource, workspace: "project-a" };
+      const access = legacyToken(key, "access", claims);
+      const refresh = legacyToken(key, "refresh", claims);
+      const list = (settings, token) => handleRequest(new Request(resource, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      }), settings);
+      const renew = (settings, token = refresh) => handleRequest(new Request(origin + "/oauth/token", {
+        method: "POST",
+        body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: token }),
+      }), settings);
+
+      const blocked = { ...env, MCP_OAUTH_PASSWORD_HASH: oldHash };
+      assert.equal((await list(blocked, access)).status, 503);
+      assert.equal((await renew(blocked)).status, 503);
+
+      assert.equal((await list(env, access)).status, 200);
+      const renewed = await renew(env);
+      assert.equal(renewed.status, 200);
+      const { access_token } = await renewed.json();
+      const discovery = await list(env, access_token);
+      assert.equal(discovery.status, 200);
+      assert.ok((await discovery.json()).result.tools.some((tool) => tool.name === "health_check"));
+
+      // Clients could omit the resource indicator and thus both claims.
+      assert.equal((await list(env, legacyToken(key, "access"))).status, 200);
+      const unscoped = await renew(env, legacyToken(key, "refresh"));
+      assert.equal(unscoped.status, 200);
+      assert.equal((await list(env, (await unscoped.json()).access_token)).status, 200);
+
+      const expired = { ...claims, exp: Math.floor(Date.now() / 1000) - 60 };
+      const other = { resource: origin + "/mcp/project-b", workspace: "project-b" };
+      assert.equal((await list(env, legacyToken(key, "access", other))).status, 401);
+      assert.equal((await list(env, legacyToken(key, "access", expired))).status, 401);
+      assert.equal((await renew(env, legacyToken(key, "refresh", expired))).status, 400);
+      assert.equal((await list(env, refresh)).status, 401);
+      assert.equal((await renew(env, access)).status, 400);
+
+      const changed = { ...env, OAUTH_SIGNING_KEY: key.trim() };
+      assert.equal((await list(changed, access)).status, 401);
+      assert.equal((await renew(changed)).status, 400);
+    }
   }
 });
