@@ -378,6 +378,15 @@ For end-to-end local testing without InstaBox, run `npm run runner` in a dedicat
 3. If using host mode, append `<workspace-id>.example.com` to `WORKBENCH_DOMAINS` and run `npm run deploy`.
 4. Add the new connector URL in your MCP client and run `init_workspace`.
 
+## Worktrees
+
+Workbench MCP tools accept `worktree` (a slug such as `issue-42`) and `worktree_location` (`internal` or `external`) so parallel tasks stay isolated from the primary checkout:
+
+- **`internal` (default)**: `<cloneDir>/.worktrees/<slug>`. Node.js ancestor resolution can walk up to the primary checkout's `node_modules/`, but tools that inspect project-local `node_modules/` directly (such as `cf build`) still require running `npm ci` inside the worktree.
+- **`external`**: `<WORKBENCH_HOME>/workspaces/.worktrees/<workspace>/<slug>` (default `/data/home/workspaces/.worktrees/<workspace>/<slug>`). Fully separate tree with no ancestor `node_modules/` lookup; use this when a branch changes `package.json` or `package-lock.json` or when full dependency isolation is needed.
+
+See [docs/worktrees.md](docs/worktrees.md) for selection criteria, verified `npm ci` and lockfile-change steps, and cleanup guidance.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
