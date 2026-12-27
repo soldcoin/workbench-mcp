@@ -3,12 +3,53 @@
 // env.GITHUB_APP_PRIVATE_KEY; installation tokens are cached in memory
 // until shortly before expiry and never written anywhere.
 
-import { base64UrlEncode } from "./util.js";
+import { CONTROL_CHAR_RE, base64UrlEncode } from "./util.js";
 
 // Fallback repo for callers that do not pass owner/repo explicitly.
 // Real deployments pass the workspace repo from src/workspaces.js.
 export const REPO_OWNER = "example-owner";
 export const REPO_NAME = "project-a";
+
+const ALLOWED_PRIVATE_KEY_LABELS = new Set(["RSA PRIVATE KEY", "PRIVATE KEY"]);
+const GITHUB_APP_ID_RE = /^(?:[1-9]\d*|Iv\d+(?:\.[0-9a-fA-F]{16}|[A-Za-z]{2}[A-Za-z0-9]{10,}))$/;
+
+// Validate GITHUB_APP_ID (positive numeric App ID or GitHub App Client ID such as Iv1.* / Iv23li*).
+export function normalizeGitHubAppId(raw) {
+  if (raw === undefined || raw === null) {
+    throw new Error("GITHUB_APP_ID secret is not set");
+  }
+  if (typeof raw !== "string") {
+    throw new Error("invalid GITHUB_APP_ID: must be a string");
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw new Error("invalid GITHUB_APP_ID: contains control characters");
+  }
+  if (raw.trim() === "") {
+    throw new Error("GITHUB_APP_ID secret is not set");
+  }
+  if (!GITHUB_APP_ID_RE.test(raw)) {
+    throw new Error(
+      "invalid GITHUB_APP_ID: must be a positive numeric GitHub App ID or Client ID (Iv1.* / Iv23li*)",
+    );
+  }
+  return raw;
+}
+
+// Validate optional GITHUB_INSTALLATION_ID (blank/unset falls back to auto-discovery).
+export function normalizeGitHubInstallationId(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    throw new Error("invalid GITHUB_INSTALLATION_ID: expected a positive numeric ID");
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw new Error("invalid GITHUB_INSTALLATION_ID: contains control characters");
+  }
+  if (raw.trim() === "") return null;
+  if (!/^[1-9]\d*$/.test(raw)) {
+    throw new Error("invalid GITHUB_INSTALLATION_ID: expected a positive numeric ID");
+  }
+  return raw;
+}
 
 // GitHub issues App private keys as PKCS#1 PEM ("BEGIN RSA PRIVATE KEY"),
 // but WebCrypto importKey only accepts PKCS#8. Wrap PKCS#1 DER in the
@@ -31,40 +72,73 @@ export function pkcs1DerToPkcs8(pkcs1Der) {
 }
 
 export function pemToPkcs8Der(pem) {
+  if (typeof pem !== "string") {
+    throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
+  }
   // Secrets pasted via CLI sometimes arrive with literal "\n" escapes.
-  let normalized = String(pem).replace(/\\n/g, "\n").trim();
+  let normalized = pem.replace(/\\n/g, "\n").trim();
+  if (!normalized) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
+  }
   // cf CLI arg parsing chokes on multi-line --text values, so the owner may
   // paste the whole PEM base64-encoded as one line; unwrap that here.
-  if (!normalized.includes("BEGIN")) {
+  if (!normalized.includes("-----BEGIN ")) {
     try {
       const decoded = atob(normalized.replace(/\s+/g, ""));
-      if (decoded.includes("BEGIN")) normalized = decoded;
+      if (decoded.includes("-----BEGIN ")) {
+        normalized = decoded.replace(/\\n/g, "\n").trim();
+      }
     } catch { /* not base64; fall through to the PEM path and its error */ }
   }
-  const isPkcs1 = normalized.includes("BEGIN RSA PRIVATE KEY");
-  const b64 = normalized.replace(/-----BEGIN [^-]+-----/, "").replace(/-----END [^-]+-----/, "").replace(/\s+/g, "");
-  if (!b64) throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
-  const bin = atob(b64);
+  const match = /^-----BEGIN ([A-Z0-9 ]+)-----\s*([\s\S]*?)\s*-----END ([A-Z0-9 ]+)-----$/.exec(normalized);
+  if (!match) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
+  }
+  const [, beginLabel, body, endLabel] = match;
+  if (beginLabel !== endLabel) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY has mismatched PEM labels");
+  }
+  if (!ALLOWED_PRIVATE_KEY_LABELS.has(beginLabel)) {
+    throw new Error(`GITHUB_APP_PRIVATE_KEY has unsupported PEM label: ${beginLabel}`);
+  }
+  const b64 = body.replace(/\s+/g, "");
+  if (!b64 || !/^[A-Za-z0-9+/]+=*$/.test(b64) || b64.length % 4 === 1) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
+  }
+  let bin;
+  try {
+    bin = atob(b64);
+  } catch {
+    throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
+  }
+  if (!bin.length) throw new Error("GITHUB_APP_PRIVATE_KEY is empty or not a PEM");
   const der = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) der[i] = bin.charCodeAt(i);
-  return isPkcs1 ? pkcs1DerToPkcs8(der) : der;
+  return beginLabel === "RSA PRIVATE KEY" ? pkcs1DerToPkcs8(der) : der;
 }
 
-export async function signAppJwt(env, nowSeconds = Math.floor(Date.now() / 1000)) {
-  if (!env.GITHUB_APP_ID) throw new Error("GITHUB_APP_ID secret is not set");
-  if (!env.GITHUB_APP_PRIVATE_KEY) throw new Error("GITHUB_APP_PRIVATE_KEY secret is not set");
-  const key = await crypto.subtle.importKey(
+// Local WebCrypto RSA signing-key import shared by readiness checks and JWT signing.
+export async function importGitHubAppPrivateKey(pem) {
+  if (typeof pem !== "string" || !pem.trim()) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY secret is not set");
+  }
+  return crypto.subtle.importKey(
     "pkcs8",
-    pemToPkcs8Der(env.GITHUB_APP_PRIVATE_KEY),
+    pemToPkcs8Der(pem),
     { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
     false,
     ["sign"],
   );
+}
+
+export async function signAppJwt(env, nowSeconds = Math.floor(Date.now() / 1000)) {
+  const appId = normalizeGitHubAppId(env?.GITHUB_APP_ID);
+  const key = await importGitHubAppPrivateKey(env?.GITHUB_APP_PRIVATE_KEY);
   const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const payload = base64UrlEncode(JSON.stringify({
     iat: nowSeconds - 60, // clock-skew allowance, per GitHub docs
     exp: nowSeconds + 540, // 9 minutes, under GitHub's 10-minute cap
-    iss: String(env.GITHUB_APP_ID),
+    iss: appId,
   }));
   const signingInput = `${header}.${payload}`;
   const signature = await crypto.subtle.sign(
@@ -88,6 +162,7 @@ export async function getInstallationToken(env, deps = {}, owner = REPO_OWNER) {
   if (cachedToken && cachedToken.expiresAtMs - now > 5 * 60 * 1000) {
     return cachedToken.token;
   }
+  const configuredInstallationId = normalizeGitHubInstallationId(env?.GITHUB_INSTALLATION_ID);
   const jwt = await signAppJwt(env, Math.floor(now / 1000));
   const headers = {
     Authorization: `Bearer ${jwt}`,
@@ -101,7 +176,7 @@ export async function getInstallationToken(env, deps = {}, owner = REPO_OWNER) {
       { method: "POST", headers },
     );
   }
-  let res = env.GITHUB_INSTALLATION_ID ? await exchange(env.GITHUB_INSTALLATION_ID) : null;
+  let res = configuredInstallationId ? await exchange(configuredInstallationId) : null;
   if (!res || res.status === 404) {
     // Configured installation id may be wrong (e.g. App ID pasted instead).
     // Discover the real installation(s) for this App JWT and retry with the

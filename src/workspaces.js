@@ -11,7 +11,12 @@
 // example registry below is used; malformed JSON or missing required fields
 // fail closed instead of falling back silently.
 
-import { assertBranchName, resolveWorkspacePath } from "./util.js";
+import {
+  CONTROL_CHAR_RE,
+  assertBranchName,
+  normalizeAbsolutePosixPath,
+  resolveWorkspacePath,
+} from "./util.js";
 
 export const SERVICE_NAME = "workbench-mcp";
 export const SERVICE_VERSION = "1.0.0";
@@ -22,25 +27,9 @@ export const HOME_DIR = "/data/home";
 export const WORKSPACES_DIR = `${HOME_DIR}/workspaces`; // all project clones live under here
 
 export function resolveHomeDir(env) {
-  const raw = env?.WORKBENCH_HOME;
-  if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) {
-    return HOME_DIR;
-  }
-  if (typeof raw !== "string" || !raw.startsWith("/")) {
-    throw new Error(`invalid WORKBENCH_HOME: ${JSON.stringify(raw)} (must be an absolute path starting with "/")`);
-  }
-  if (/[\0\r\n]/.test(raw)) {
-    throw new Error("invalid WORKBENCH_HOME: contains control characters");
-  }
-  const trimmed = raw.replace(/\/+$/, "");
-  if (!trimmed) {
-    throw new Error('invalid WORKBENCH_HOME: must not be "/"');
-  }
-  const segments = trimmed.split("/").slice(1);
-  if (segments.some((s) => !s || s === "." || s === "..")) {
-    throw new Error('invalid WORKBENCH_HOME: must be normalised without "." or ".." segments');
-  }
-  return trimmed;
+  return normalizeAbsolutePosixPath(env?.WORKBENCH_HOME, "WORKBENCH_HOME", {
+    defaultPath: HOME_DIR,
+  });
 }
 
 export function resolveWorkspacesDir(env) {
@@ -215,21 +204,11 @@ function validateCloneDir(cloneDir, id, workspacesDir = WORKSPACES_DIR) {
   if (cloneDir === undefined || cloneDir === null) {
     return `${workspacesDir}/${id}`;
   }
-  if (typeof cloneDir !== "string" || !cloneDir.startsWith("/")) {
-    throw new Error(`invalid WORKSPACES_JSON (${id}): cloneDir must be an absolute path starting with "/"`);
+  try {
+    return normalizeAbsolutePosixPath(cloneDir, "cloneDir");
+  } catch (err) {
+    throw new Error(`invalid WORKSPACES_JSON (${id}): ${err.message.replace(/^invalid /, "")}`);
   }
-  if (/[\0\r\n]/.test(cloneDir)) {
-    throw new Error(`invalid WORKSPACES_JSON (${id}): cloneDir contains control characters`);
-  }
-  const trimmed = cloneDir.replace(/\/+$/, "");
-  if (!trimmed) {
-    throw new Error(`invalid WORKSPACES_JSON (${id}): cloneDir must not be "/"`);
-  }
-  const segments = trimmed.split("/").slice(1);
-  if (segments.some((s) => !s || s === "." || s === "..")) {
-    throw new Error(`invalid WORKSPACES_JSON (${id}): cloneDir must be normalised without "." or ".." segments`);
-  }
-  return trimmed;
 }
 
 function requireNonEmptyString(obj, field, id) {
@@ -451,6 +430,9 @@ function configuredMainHost(env) {
   if (raw === undefined || raw === null) return null;
   if (typeof raw !== "string") {
     throw new Error("invalid MAIN_HOST: expected a hostname string");
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw new Error("invalid MAIN_HOST: contains control characters");
   }
   const trimmed = raw.trim().toLowerCase();
   if (!trimmed) return null;

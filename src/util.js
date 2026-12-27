@@ -1,6 +1,7 @@
-// Shared helpers: encoding, truncation, workspace path confinement.
+// Shared helpers: encoding, truncation, URL/secret/path normalization, workspace path confinement.
 
 export const MAX_OUTPUT_BYTES = 30 * 1024; // ~30KB back to Gemini per tool call
+export const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 export function base64UrlEncode(bytes) {
   const buf = bytes instanceof Uint8Array ? bytes : new TextEncoder().encode(String(bytes));
@@ -30,6 +31,126 @@ export function randomToken(bytes = 32) {
 export async function sha256Hex(value) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Validate and normalize an absolute POSIX directory path shared across
+// WORKSPACE_DIR, WORKBENCH_HOME, and workspace cloneDir.
+export function normalizeAbsolutePosixPath(raw, name, { defaultPath } = {}) {
+  if (raw === undefined || raw === null) {
+    if (defaultPath !== undefined) return defaultPath;
+    throw new Error(`${name} is missing`);
+  }
+  if (typeof raw !== "string") {
+    throw new Error(`invalid ${name}: must be an absolute path starting with "/"`);
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw new Error(`invalid ${name}: contains control characters`);
+  }
+  if (raw.trim() === "") {
+    if (defaultPath !== undefined) return defaultPath;
+    throw new Error(`${name} is missing`);
+  }
+  if (raw !== raw.trim()) {
+    throw new Error(`invalid ${name}: must not have leading or trailing whitespace`);
+  }
+  if (!raw.startsWith("/")) {
+    throw new Error(`invalid ${name}: must be an absolute path starting with "/"`);
+  }
+  const trimmed = raw.replace(/\/+$/, "");
+  if (!trimmed) {
+    throw new Error(`invalid ${name}: must not be "/"`);
+  }
+  const segments = trimmed.split("/").slice(1);
+  if (segments.some((s) => !s || s === "." || s === "..")) {
+    throw new Error(`invalid ${name}: must be normalised without "." or ".." segments`);
+  }
+  return trimmed;
+}
+
+// Validate a secret sent in HTTP request headers (Authorization Bearer / X-API-Key).
+// Rejects control characters, whitespace, and non-ASCII bytes that either fail
+// Fetch Headers construction (TypeError / ByteString) or cause silent auth drift.
+export function normalizeHeaderSecret(raw, name) {
+  if (raw === undefined || raw === null) {
+    throw new Error(`${name} secret is not set`);
+  }
+  if (typeof raw !== "string") {
+    throw new Error(`invalid ${name}: must be a string`);
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw new Error(`invalid ${name}: contains control characters`);
+  }
+  if (raw.trim() === "") {
+    throw new Error(`${name} secret is not set`);
+  }
+  if (!/^[\x21-\x7e]+$/.test(raw)) {
+    throw new Error(`invalid ${name}: must contain only printable ASCII characters without whitespace`);
+  }
+  return raw;
+}
+
+// Validate and normalize an HTTP(S) base URL shared by readiness checks and
+// execution backend clients (InstaBoxClient and LocalRunnerClient).
+// Rejects control characters, empty authorities, URL credentials (userinfo),
+// backslashes, internal whitespace, query strings, and fragments (including
+// bare "?" or "#") so constructing a Fetch Request and appending API paths
+// such as "/v1/exec" always behave identically in readiness and runtime.
+// When `defaultUrl` is provided, undefined / null / space-only overrides
+// consistently fall back to `defaultUrl`.
+export function normalizeHttpBaseUrl(raw, name, { defaultUrl } = {}) {
+  if (raw === undefined || raw === null) {
+    if (defaultUrl !== undefined) return defaultUrl.replace(/\/+$/, "");
+    throw new Error(`${name} secret is not set`);
+  }
+  if (typeof raw !== "string") {
+    throw new Error(`invalid ${name}: expected an http:// or https:// URL`);
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw new Error(`invalid ${name}: contains control characters`);
+  }
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    if (defaultUrl !== undefined) return defaultUrl.replace(/\/+$/, "");
+    throw new Error(`${name} secret is not set`);
+  }
+  if (!/^https?:\/\//i.test(trimmed)) {
+    throw new Error(`invalid ${name}: expected an http:// or https:// URL`);
+  }
+  if (/[\s\\]/.test(trimmed)) {
+    throw new Error(`invalid ${name}: contains invalid characters`);
+  }
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    throw new Error(`invalid ${name}: must not include query string or fragment`);
+  }
+  const afterScheme = trimmed.slice(trimmed.indexOf("://") + 3);
+  const slashIdx = afterScheme.indexOf("/");
+  const rawAuthority = slashIdx === -1 ? afterScheme : afterScheme.slice(0, slashIdx);
+  if (!rawAuthority) {
+    throw new Error(`invalid ${name}: expected an http:// or https:// URL with a host`);
+  }
+  if (rawAuthority.includes("@")) {
+    throw new Error(`invalid ${name}: must not include credentials (userinfo)`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`invalid ${name}: expected an http:// or https:// URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`invalid ${name}: expected an http:// or https:// URL`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`invalid ${name}: must not include credentials (userinfo)`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`invalid ${name}: must not include query string or fragment`);
+  }
+  if (!parsed.hostname) {
+    throw new Error(`invalid ${name}: expected an http:// or https:// URL`);
+  }
+  const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${normalizedPath}`;
 }
 
 // Truncate a string to at most maxBytes of UTF-8, keeping the head and the

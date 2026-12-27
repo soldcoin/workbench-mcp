@@ -13,9 +13,17 @@
 // approve-page password attempts are not rate-limited across isolates.
 //
 // Admin password check uses env.MCP_OAUTH_PASSWORD_HASH in the format
-// "pbkdf2_sha256:<iterations>:<salt_b64>:<hash_b64>".
+// "pbkdf2_sha256:<iterations>:<salt_b64>:<hash_b64>" with 1000..50000
+// iterations, at least 16 bytes of salt, and a 32-byte SHA-256 verifier.
 
-import { base64UrlEncode, base64UrlDecodeToBytes, base64UrlDecodeToString, escapeHtml, randomToken } from "./util.js";
+import {
+  CONTROL_CHAR_RE,
+  base64UrlEncode,
+  base64UrlDecodeToBytes,
+  base64UrlDecodeToString,
+  escapeHtml,
+  randomToken,
+} from "./util.js";
 import { SERVICE_NAME, workspaceIdFromResource, getWorkspace } from "./workspaces.js";
 
 export const ACCESS_TTL = 3600;
@@ -24,15 +32,53 @@ export const CODE_TTL = 300;
 const TXN_TTL = 600;
 export const SCOPE = "mcp";
 
-async function hmacKey(env) {
-  if (!env.OAUTH_SIGNING_KEY) throw new Error("OAUTH_SIGNING_KEY secret is not set");
+export const PASSWORD_HASH_MIN_ITERATIONS = 1000;
+export const PASSWORD_HASH_MAX_ITERATIONS = 50000;
+export const PASSWORD_HASH_MIN_SALT_BYTES = 16;
+export const PASSWORD_HASH_BYTES = 32;
+
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function decodeStrictBase64(value) {
+  if (typeof value !== "string" || value.length === 0 || value.length % 4 !== 0) {
+    return null;
+  }
+  if (!STRICT_BASE64_RE.test(value)) {
+    return null;
+  }
+  let bin;
+  try {
+    bin = atob(value);
+  } catch {
+    return null;
+  }
+  // Reject non-canonical trailing bits (e.g. "AB==" whose discarded bits decode to "AA==").
+  if (btoa(bin) !== value) {
+    return null;
+  }
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+// Local WebCrypto HMAC signing-key import shared by readiness checks and OAuth
+// blob signing/verification. Raw bytes are preserved unchanged so existing
+// signing keys and issued tokens remain backward compatible.
+export async function importOAuthSigningKey(raw) {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new Error("OAUTH_SIGNING_KEY secret is not set");
+  }
   return crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(env.OAUTH_SIGNING_KEY),
+    new TextEncoder().encode(raw),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign", "verify"],
   );
+}
+
+async function hmacKey(env) {
+  return importOAuthSigningKey(env?.OAUTH_SIGNING_KEY);
 }
 
 // Signed blob: base64url(JSON payload incl. typ/exp) + "." + base64url(HMAC)
@@ -60,25 +106,75 @@ export async function verifyBlob(env, blob, expectedType, nowSeconds = Math.floo
   return payload;
 }
 
-export async function verifyPassword(env, password) {
-  const stored = env.MCP_OAUTH_PASSWORD_HASH || "";
-  const parts = stored.split(":");
-  if (parts.length !== 4 || parts[0] !== "pbkdf2_sha256") return false;
+// Strict validator shared by readiness checks and password verification.
+// Throws a descriptive internal Error on any missing, malformed, truncated, or
+// out-of-bounds password hash.
+export function validatePasswordHash(stored) {
+  if (typeof stored !== "string") {
+    throw new Error("MCP_OAUTH_PASSWORD_HASH is missing");
+  }
+  if (CONTROL_CHAR_RE.test(stored)) {
+    throw new Error("MCP_OAUTH_PASSWORD_HASH contains control characters");
+  }
+  const trimmed = stored.trim();
+  if (!trimmed) {
+    throw new Error("MCP_OAUTH_PASSWORD_HASH is missing");
+  }
+  const parts = trimmed.split(":");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2_sha256") {
+    throw new Error("MCP_OAUTH_PASSWORD_HASH must use pbkdf2_sha256:<iterations>:<salt_b64>:<hash_b64>");
+  }
+  if (!/^[1-9]\d*$/.test(parts[1])) {
+    throw new Error("MCP_OAUTH_PASSWORD_HASH iterations must be a positive base-10 integer");
+  }
   const iterations = Number(parts[1]);
-  if (!Number.isInteger(iterations) || iterations < 1) return false;
+  if (!Number.isSafeInteger(iterations) || iterations < PASSWORD_HASH_MIN_ITERATIONS) {
+    throw new Error(
+      `MCP_OAUTH_PASSWORD_HASH iterations must be at least ${PASSWORD_HASH_MIN_ITERATIONS} (recommended: 10000)`,
+    );
+  }
   // Workers free-plan CPU budget: 600k iterations blows it (error 1101 on
   // approve). Hashes for this Worker must use <=50000 iterations (10000 rec.).
-  if (iterations > 50000) throw new Error("MCP_OAUTH_PASSWORD_HASH iterations too high for Worker CPU; regenerate with 10000");
-  let salt, expected;
+  if (iterations > PASSWORD_HASH_MAX_ITERATIONS) {
+    throw new Error("MCP_OAUTH_PASSWORD_HASH iterations too high for Worker CPU; regenerate with 10000");
+  }
+  const salt = decodeStrictBase64(parts[2]);
+  if (!salt) {
+    throw new Error("MCP_OAUTH_PASSWORD_HASH salt must be valid canonical padded Base64");
+  }
+  if (salt.length < PASSWORD_HASH_MIN_SALT_BYTES) {
+    throw new Error(`MCP_OAUTH_PASSWORD_HASH salt must decode to at least ${PASSWORD_HASH_MIN_SALT_BYTES} bytes`);
+  }
+  const expected = decodeStrictBase64(parts[3]);
+  if (!expected) {
+    throw new Error("MCP_OAUTH_PASSWORD_HASH hash must be valid canonical padded Base64");
+  }
+  if (expected.length !== PASSWORD_HASH_BYTES) {
+    throw new Error(
+      `MCP_OAUTH_PASSWORD_HASH hash must decode to exactly ${PASSWORD_HASH_BYTES} bytes (PBKDF2-SHA256)`,
+    );
+  }
+  return { iterations, salt, expected };
+}
+
+export function parsePasswordHash(stored) {
   try {
-    salt = Uint8Array.from(atob(parts[2]), (c) => c.charCodeAt(0));
-    expected = Uint8Array.from(atob(parts[3]), (c) => c.charCodeAt(0));
-  } catch { return false; }
+    return validatePasswordHash(stored);
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyPassword(env, password) {
+  if (typeof password !== "string") return false;
+  const parsed = parsePasswordHash(env?.MCP_OAUTH_PASSWORD_HASH);
+  if (!parsed) return false;
+  const { iterations, salt, expected } = parsed;
   const keyMaterial = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
   const bits = await crypto.subtle.deriveBits(
     { name: "PBKDF2", hash: "SHA-256", salt, iterations },
     keyMaterial,
-    expected.length * 8,
+    PASSWORD_HASH_BYTES * 8,
   );
   const actual = new Uint8Array(bits);
   let diff = actual.length ^ expected.length;

@@ -8,9 +8,36 @@
 // Auth: X-API-Key header. An idle-paused machine auto-wakes on lease/exec/
 // file access (up to ~45s); a manually paused/stopped one does not.
 
-import { randomToken } from "./util.js";
+import {
+  CONTROL_CHAR_RE,
+  normalizeAbsolutePosixPath,
+  normalizeHeaderSecret,
+  normalizeHttpBaseUrl,
+  randomToken,
+} from "./util.js";
 
-const DEFAULT_BASE = "https://api.instabox.sh";
+export const DEFAULT_INSTABOX_API_BASE = "https://api.instabox.sh";
+
+export function normalizeMachineId(raw) {
+  if (raw === undefined || raw === null) {
+    throw new Error("INSTABOX_MACHINE_ID is not set (set it to your InstaBox machine ID)");
+  }
+  if (typeof raw !== "string") {
+    throw new Error("invalid INSTABOX_MACHINE_ID: must be a string");
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw new Error("invalid INSTABOX_MACHINE_ID: contains control characters");
+  }
+  if (raw.trim() === "") {
+    throw new Error("INSTABOX_MACHINE_ID is not set (set it to your InstaBox machine ID)");
+  }
+  if (!/^[\x21-\x7e]+$/.test(raw) || /[/?#\\]/.test(raw) || raw === "." || raw === "..") {
+    throw new Error(
+      "invalid INSTABOX_MACHINE_ID: must be a printable ASCII path segment without whitespace or reserved characters",
+    );
+  }
+  return raw;
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -18,20 +45,41 @@ function sleep(ms) {
 
 export class InstaBoxClient {
   constructor(env, deps = {}) {
-    this.apiKey = env.INSTABOX_API_KEY;
+    this.apiKey = env?.INSTABOX_API_KEY;
     // No built-in defaults: the machine ID and default workspace directory
     // are operator-specific and must come from the environment (or deps in
     // tests). Requests fail with a clear error when they are unset.
-    this.machineId = deps.machineId || env.INSTABOX_MACHINE_ID;
-    this.workspaceDir = deps.workspaceDir || env.WORKSPACE_DIR;
-    this.base = (env.INSTABOX_API_BASE || DEFAULT_BASE).replace(/\/+$/, "");
+    this.machineId = deps.machineId ?? env?.INSTABOX_MACHINE_ID;
+    this.workspaceDir = deps.workspaceDir ?? env?.WORKSPACE_DIR;
+    this.rawBase = env?.INSTABOX_API_BASE;
     this.fetchImpl = deps.fetchImpl || fetch.bind(globalThis);
     this.sleepImpl = deps.sleepImpl || sleep;
     this.maxRetries = deps.maxRetries ?? 4;
   }
 
+  resolveBase() {
+    return normalizeHttpBaseUrl(this.rawBase, "INSTABOX_API_BASE", {
+      defaultUrl: DEFAULT_INSTABOX_API_BASE,
+    });
+  }
+
+  resolveMachineId() {
+    return normalizeMachineId(this.machineId);
+  }
+
+  resolveApiKey() {
+    return normalizeHeaderSecret(this.apiKey, "INSTABOX_API_KEY");
+  }
+
+  resolveDefaultWorkspaceDir() {
+    if (this.workspaceDir === undefined || this.workspaceDir === null || this.workspaceDir === "") {
+      throw new Error("no working directory: pass cwd or set WORKSPACE_DIR to the default workspace directory on the machine");
+    }
+    return normalizeAbsolutePosixPath(this.workspaceDir, "WORKSPACE_DIR");
+  }
+
   machinePath(suffix) {
-    return `${this.base}/v1/machines/${encodeURIComponent(this.machineId)}${suffix}`;
+    return `${this.resolveBase()}/v1/machines/${encodeURIComponent(this.resolveMachineId())}${suffix}`;
   }
 
   // One API call with bounded retry on 409/429/503. Exec is not
@@ -40,13 +88,13 @@ export class InstaBoxClient {
   // quota_exceeded (concurrent-request limit; command never started), or
   // an error body with retryable === true.
   async request(path, init = {}, { idempotent = false } = {}) {
-    if (!this.apiKey) throw new Error("INSTABOX_API_KEY secret is not set");
-    if (!this.machineId) throw new Error("INSTABOX_MACHINE_ID is not set (set it to your InstaBox machine ID)");
+    const apiKey = this.resolveApiKey();
+    this.resolveMachineId();
     let lastError;
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       const res = await this.fetchImpl(path, {
         ...init,
-        headers: { "X-API-Key": this.apiKey, ...(init.headers || {}) },
+        headers: { "X-API-Key": apiKey, ...(init.headers || {}) },
       });
       if (res.ok) return res;
       const bodyText = await res.text().catch(() => "");
@@ -105,10 +153,7 @@ export class InstaBoxClient {
   }
 
   async exec({ cmd, argv, cwd, envs, timeoutSeconds = 60, noHistory = false }) {
-    const effectiveCwd = cwd || this.workspaceDir;
-    if (!effectiveCwd) {
-      throw new Error("no working directory: pass cwd or set WORKSPACE_DIR to the default workspace directory on the machine");
-    }
+    const effectiveCwd = cwd || this.resolveDefaultWorkspaceDir();
     const body = { cwd: effectiveCwd, timeoutSeconds };
     if (cmd) body.cmd = cmd;
     if (argv) body.argv = argv;

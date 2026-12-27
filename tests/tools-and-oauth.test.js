@@ -399,12 +399,16 @@ test("git_push_branch: token in envs only, never in cmd; master refused", async 
 // --- OAuth + MCP end-to-end with an in-process password hash ---
 
 async function makeEnv() {
-  const iterations = 1000; // test speed only; production hash uses 600000
+  const iterations = 1000; // test speed only; production hash uses 10000
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const keyMaterial = await crypto.subtle.importKey("raw", new TextEncoder().encode("test-password"), "PBKDF2", false, ["deriveBits"]);
   const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations }, keyMaterial, 256);
   const b64 = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)));
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   return {
+    WORKSPACE_DIR: "/data/home/workspaces/project-a",
+    GITHUB_APP_ID: "123456",
+    GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
     OAUTH_SIGNING_KEY: "test-signing-key-placeholder",
     MCP_OAUTH_PASSWORD_HASH: `pbkdf2_sha256:${iterations}:${b64(salt)}:${b64(bits)}`,
     INSTABOX_API_KEY: "ibk_test", INSTABOX_MACHINE_ID: "m_test",

@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import { handleRequest } from "../src/index.js";
 import { signBlob } from "../src/oauth.js";
 import { toolsForWorkspace, callTool } from "../src/tools.js";
@@ -8,7 +9,17 @@ import {
   makeWorkspaceContext, worktreeRootDir, assertWorktreeSlug,
 } from "../src/workspaces.js";
 
-const ENV = { OAUTH_SIGNING_KEY: "test-signing-key-placeholder" };
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const ENV = {
+  WORKSPACE_DIR: "/data/home/workspaces/project-a",
+  GITHUB_APP_ID: "123456",
+  GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
+  OAUTH_SIGNING_KEY: "test-signing-key-placeholder",
+  MCP_OAUTH_PASSWORD_HASH:
+    "pbkdf2_sha256:10000:AAAAAAAAAAAAAAAAAAAAAA==:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+  INSTABOX_API_KEY: "ibk_test_placeholder",
+  INSTABOX_MACHINE_ID: "m_test",
+};
 
 async function tokenFor(workspace) {
   return signBlob(ENV, {

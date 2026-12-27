@@ -5,39 +5,40 @@
 // machine. The runner is assumed to be already running on the operator's host,
 // so withLease executes the callback directly without an activity-lease round trip.
 
+import {
+  normalizeAbsolutePosixPath,
+  normalizeHeaderSecret,
+  normalizeHttpBaseUrl,
+} from "./util.js";
+
 export class LocalRunnerClient {
   constructor(env, deps = {}) {
-    this.base = (deps.runnerUrl ?? env?.RUNNER_URL ?? "").trim().replace(/\/+$/, "");
+    this.rawBase = deps.runnerUrl ?? env?.RUNNER_URL;
     this.token = deps.runnerToken ?? env?.RUNNER_TOKEN;
-    this.workspaceDir = deps.workspaceDir || env?.WORKSPACE_DIR;
+    this.workspaceDir = deps.workspaceDir ?? env?.WORKSPACE_DIR;
     this.fetchImpl = deps.fetchImpl || fetch.bind(globalThis);
   }
 
   validateConfig() {
-    if (!this.base) {
-      throw new Error("RUNNER_URL secret is not set (set it to your local/self-hosted runner base URL)");
+    const base = normalizeHttpBaseUrl(this.rawBase, "RUNNER_URL");
+    const token = normalizeHeaderSecret(this.token, "RUNNER_TOKEN");
+    return { base, token };
+  }
+
+  resolveDefaultWorkspaceDir() {
+    if (this.workspaceDir === undefined || this.workspaceDir === null || this.workspaceDir === "") {
+      throw new Error("no working directory: pass cwd or set WORKSPACE_DIR to the default workspace directory on the machine");
     }
-    let parsed;
-    try {
-      parsed = new URL(this.base);
-    } catch {
-      throw new Error(`invalid RUNNER_URL: ${JSON.stringify(this.base)} (expected an http:// or https:// URL)`);
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`invalid RUNNER_URL: ${JSON.stringify(this.base)} (expected an http:// or https:// URL)`);
-    }
-    if (!this.token) {
-      throw new Error("RUNNER_TOKEN secret is not set");
-    }
+    return normalizeAbsolutePosixPath(this.workspaceDir, "WORKSPACE_DIR");
   }
 
   async request(path, init = {}) {
-    this.validateConfig();
-    const url = `${this.base}${path}`;
+    const { base, token } = this.validateConfig();
+    const url = `${base}${path}`;
     const res = await this.fetchImpl(url, {
       ...init,
       headers: {
-        Authorization: `Bearer ${this.token}`,
+        Authorization: `Bearer ${token}`,
         ...(init.headers || {}),
       },
     });
@@ -59,10 +60,7 @@ export class LocalRunnerClient {
   }
 
   async exec({ cmd, argv, cwd, envs, timeoutSeconds = 60 }) {
-    const effectiveCwd = cwd || this.workspaceDir;
-    if (!effectiveCwd) {
-      throw new Error("no working directory: pass cwd or set WORKSPACE_DIR to the default workspace directory on the machine");
-    }
+    const effectiveCwd = cwd || this.resolveDefaultWorkspaceDir();
     const body = { cwd: effectiveCwd, timeoutSeconds };
     if (cmd) body.cmd = cmd;
     if (argv) body.argv = argv;
