@@ -9,7 +9,7 @@ import {
 } from "../src/github.js";
 import { DEFAULT_INSTABOX_API_BASE, normalizeMachineId } from "../src/instabox.js";
 import { importOAuthSigningKey, validatePasswordHash } from "../src/oauth.js";
-import { normalizeAbsolutePosixPath, normalizeHeaderSecret, normalizeHttpBaseUrl } from "../src/util.js";
+import { CONTROL_CHAR_RE, normalizeAbsolutePosixPath, normalizeHeaderSecret, normalizeHttpBaseUrl } from "../src/util.js";
 import { getWorkspaces, resolveHomeDir, resolveMainHost } from "../src/workspaces.js";
 
 async function diagnose(env) {
@@ -19,14 +19,24 @@ async function diagnose(env) {
   if (ready) return [];
 
   const issues = [];
-  async function check(field, validate, category = "invalid") {
+  function report(field, category = "invalid") {
     const value = env[field];
+    if (value == null) category = "missing";
+    else if (typeof value !== "string") category = "invalid_type";
+    else if (!value.trim()) {
+      // Key importers treat all blank strings as missing. Other validators
+      // reject controls before checking for blank or defaulted values.
+      const key = field === "GITHUB_APP_PRIVATE_KEY" || field === "OAUTH_SIGNING_KEY";
+      if (key || !CONTROL_CHAR_RE.test(value)) category = "missing";
+    }
+    issues.push({ field, category });
+  }
+
+  async function check(field, validate, category) {
     try {
-      await validate(value, field);
+      await validate(env[field], field);
     } catch {
-      if (value == null || (typeof value === "string" && !value.trim())) category = "missing";
-      else if (typeof value !== "string") category = "invalid_type";
-      issues.push({ field, category });
+      report(field, category);
     }
   }
 
@@ -51,7 +61,7 @@ async function diagnose(env) {
     await check("INSTABOX_API_BASE", (value, field) =>
       normalizeHttpBaseUrl(value, field, { defaultUrl: DEFAULT_INSTABOX_API_BASE }));
   } else {
-    issues.push({ field: "EXECUTION_BACKEND", category: "invalid" });
+    report("EXECUTION_BACKEND");
   }
 
   return issues.length ? issues : [{ field: "CONFIG", category: "unclassified" }];
