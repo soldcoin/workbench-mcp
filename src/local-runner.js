@@ -5,31 +5,40 @@
 // machine. The runner is assumed to be already running on the operator's host,
 // so withLease executes the callback directly without an activity-lease round trip.
 
-import { normalizeHttpBaseUrl } from "./util.js";
+import {
+  normalizeAbsolutePosixPath,
+  normalizeHeaderSecret,
+  normalizeHttpBaseUrl,
+} from "./util.js";
 
 export class LocalRunnerClient {
   constructor(env, deps = {}) {
     this.rawBase = deps.runnerUrl ?? env?.RUNNER_URL;
     this.token = deps.runnerToken ?? env?.RUNNER_TOKEN;
-    this.workspaceDir = deps.workspaceDir || env?.WORKSPACE_DIR;
+    this.workspaceDir = deps.workspaceDir ?? env?.WORKSPACE_DIR;
     this.fetchImpl = deps.fetchImpl || fetch.bind(globalThis);
   }
 
   validateConfig() {
     const base = normalizeHttpBaseUrl(this.rawBase, "RUNNER_URL");
-    if (typeof this.token !== "string" || !this.token.trim()) {
-      throw new Error("RUNNER_TOKEN secret is not set");
+    const token = normalizeHeaderSecret(this.token, "RUNNER_TOKEN");
+    return { base, token };
+  }
+
+  resolveDefaultWorkspaceDir() {
+    if (this.workspaceDir === undefined || this.workspaceDir === null || this.workspaceDir === "") {
+      throw new Error("no working directory: pass cwd or set WORKSPACE_DIR to the default workspace directory on the machine");
     }
-    return base;
+    return normalizeAbsolutePosixPath(this.workspaceDir, "WORKSPACE_DIR");
   }
 
   async request(path, init = {}) {
-    const base = this.validateConfig();
+    const { base, token } = this.validateConfig();
     const url = `${base}${path}`;
     const res = await this.fetchImpl(url, {
       ...init,
       headers: {
-        Authorization: `Bearer ${this.token}`,
+        Authorization: `Bearer ${token}`,
         ...(init.headers || {}),
       },
     });
@@ -51,10 +60,7 @@ export class LocalRunnerClient {
   }
 
   async exec({ cmd, argv, cwd, envs, timeoutSeconds = 60 }) {
-    const effectiveCwd = cwd || this.workspaceDir;
-    if (!effectiveCwd) {
-      throw new Error("no working directory: pass cwd or set WORKSPACE_DIR to the default workspace directory on the machine");
-    }
+    const effectiveCwd = cwd || this.resolveDefaultWorkspaceDir();
     const body = { cwd: effectiveCwd, timeoutSeconds };
     if (cmd) body.cmd = cmd;
     if (argv) body.argv = argv;

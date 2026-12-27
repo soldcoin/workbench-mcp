@@ -8,9 +8,9 @@
 // with zero config changes; if only RUNNER_URL is configured, "local" is
 // selected automatically. Invalid EXECUTION_BACKEND values fail closed.
 
-import { DEFAULT_INSTABOX_API_BASE, InstaBoxClient } from "./instabox.js";
+import { DEFAULT_INSTABOX_API_BASE, InstaBoxClient, normalizeMachineId } from "./instabox.js";
 import { LocalRunnerClient } from "./local-runner.js";
-import { normalizeHttpBaseUrl } from "./util.js";
+import { CONTROL_CHAR_RE, normalizeHeaderSecret, normalizeHttpBaseUrl } from "./util.js";
 
 const VALID_BACKENDS = new Set(["instabox", "local"]);
 
@@ -24,14 +24,23 @@ export function validateHttpUrl(raw, name, options) {
 
 export function resolveExecutionBackend(env) {
   const raw = env?.EXECUTION_BACKEND;
-  if (raw !== undefined && raw !== null && String(raw).trim() !== "") {
-    const normalized = String(raw).trim().toLowerCase();
-    if (!VALID_BACKENDS.has(normalized)) {
-      throw new Error(
-        `invalid EXECUTION_BACKEND: ${JSON.stringify(raw)} (expected "instabox" or "local")`,
-      );
+  if (raw !== undefined && raw !== null) {
+    if (typeof raw !== "string") {
+      throw new Error('invalid EXECUTION_BACKEND: expected "instabox" or "local"');
     }
-    return normalized;
+    if (CONTROL_CHAR_RE.test(raw)) {
+      throw new Error("invalid EXECUTION_BACKEND: contains control characters");
+    }
+    const trimmed = raw.trim();
+    if (trimmed !== "") {
+      const normalized = trimmed.toLowerCase();
+      if (!VALID_BACKENDS.has(normalized)) {
+        throw new Error(
+          `invalid EXECUTION_BACKEND: ${JSON.stringify(raw)} (expected "instabox" or "local")`,
+        );
+      }
+      return normalized;
+    }
   }
   if (hasNonEmptyString(env?.INSTABOX_API_KEY) || hasNonEmptyString(env?.INSTABOX_MACHINE_ID)) {
     return "instabox";
@@ -46,17 +55,11 @@ export function validateBackendConfig(env) {
   const backend = resolveExecutionBackend(env);
   if (backend === "local") {
     const baseUrl = normalizeHttpBaseUrl(env?.RUNNER_URL, "RUNNER_URL");
-    if (!hasNonEmptyString(env?.RUNNER_TOKEN)) {
-      throw new Error("RUNNER_TOKEN secret is not set");
-    }
+    normalizeHeaderSecret(env?.RUNNER_TOKEN, "RUNNER_TOKEN");
     return { backend, baseUrl };
   }
-  if (!hasNonEmptyString(env?.INSTABOX_API_KEY)) {
-    throw new Error("INSTABOX_API_KEY secret is not set");
-  }
-  if (!hasNonEmptyString(env?.INSTABOX_MACHINE_ID)) {
-    throw new Error("INSTABOX_MACHINE_ID secret is not set");
-  }
+  normalizeHeaderSecret(env?.INSTABOX_API_KEY, "INSTABOX_API_KEY");
+  normalizeMachineId(env?.INSTABOX_MACHINE_ID);
   const baseUrl = normalizeHttpBaseUrl(env?.INSTABOX_API_BASE, "INSTABOX_API_BASE", {
     defaultUrl: DEFAULT_INSTABOX_API_BASE,
   });

@@ -3,13 +3,18 @@
 // Deploy-time secret bindings are intentionally omitted from production and
 // preview builds in cloudflare.config.ts so fresh Deploy to Cloudflare wizard
 // deployments can publish before secrets are entered. Instead, this module
-// enforces all core and selected-backend settings locally at runtime (with
-// zero network calls or backend wake-ups) and is checked by /readyz, OAuth
-// endpoints, and protected MCP endpoints.
+// enforces all core, optional-when-set, and selected-backend settings locally
+// at runtime (with zero network calls or backend wake-ups) using the exact same
+// validators that OAuth, GitHub App signing, and backend clients execute.
 
 import { resolveExecutionBackend, validateBackendConfig } from "./executor.js";
-import { importGitHubAppPrivateKey } from "./github.js";
-import { parsePasswordHash } from "./oauth.js";
+import {
+  importGitHubAppPrivateKey,
+  normalizeGitHubAppId,
+  normalizeGitHubInstallationId,
+} from "./github.js";
+import { importOAuthSigningKey, validatePasswordHash } from "./oauth.js";
+import { normalizeAbsolutePosixPath } from "./util.js";
 import { getWorkspaces, resolveMainHost } from "./workspaces.js";
 
 export const REQUIRED_CORE_SECRETS = Object.freeze([
@@ -20,45 +25,40 @@ export const REQUIRED_CORE_SECRETS = Object.freeze([
   "MCP_OAUTH_PASSWORD_HASH",
 ]);
 
-function isNonEmptyString(value) {
-  return typeof value === "string" && value.trim().length > 0;
-}
-
 function validateWorkspaceDir(raw) {
-  if (!isNonEmptyString(raw)) return "WORKSPACE_DIR is missing";
-  const value = raw.trim();
-  if (!value.startsWith("/")) return 'WORKSPACE_DIR must be an absolute path starting with "/"';
-  if (/[\0\r\n]/.test(value)) return "WORKSPACE_DIR contains control characters";
-  const trimmed = value.replace(/\/+$/, "");
-  if (!trimmed) return 'WORKSPACE_DIR must not be "/"';
-  const segments = trimmed.split("/").slice(1);
-  if (segments.some((s) => !s || s === "." || s === "..")) {
-    return 'WORKSPACE_DIR must be normalised without "." or ".." segments';
+  try {
+    normalizeAbsolutePosixPath(raw, "WORKSPACE_DIR");
+    return null;
+  } catch (err) {
+    return err?.message || "WORKSPACE_DIR is invalid";
   }
-  return null;
 }
 
 export function validatePasswordHashFormat(raw) {
-  if (!isNonEmptyString(raw)) return "MCP_OAUTH_PASSWORD_HASH is missing";
   try {
-    const parsed = parsePasswordHash(raw);
-    if (!parsed) {
-      return "MCP_OAUTH_PASSWORD_HASH must use pbkdf2_sha256:<iterations>:<salt_b64>:<hash_b64>";
-    }
+    validatePasswordHash(raw);
+    return null;
   } catch (err) {
     return err?.message || "MCP_OAUTH_PASSWORD_HASH is invalid";
   }
-  return null;
 }
 
 async function validatePrivateKeyPem(raw) {
-  if (!isNonEmptyString(raw)) return "GITHUB_APP_PRIVATE_KEY is missing";
   try {
     await importGitHubAppPrivateKey(raw);
+    return null;
   } catch (err) {
     return err?.message || "GITHUB_APP_PRIVATE_KEY could not be imported as an RSA signing key";
   }
-  return null;
+}
+
+async function validateOAuthSigningKey(raw) {
+  try {
+    await importOAuthSigningKey(raw);
+    return null;
+  } catch (err) {
+    return err?.message || "OAUTH_SIGNING_KEY is invalid";
+  }
 }
 
 // Validate all required runtime settings locally without network I/O.
@@ -82,16 +82,23 @@ export async function validateRuntimeConfig(env) {
   const wsDirErr = validateWorkspaceDir(env?.WORKSPACE_DIR);
   if (wsDirErr) reasons.push(wsDirErr);
 
-  if (!isNonEmptyString(env?.GITHUB_APP_ID)) {
-    reasons.push("GITHUB_APP_ID is missing");
+  try {
+    normalizeGitHubAppId(env?.GITHUB_APP_ID);
+  } catch (err) {
+    reasons.push(err?.message || "GITHUB_APP_ID is invalid");
+  }
+
+  try {
+    normalizeGitHubInstallationId(env?.GITHUB_INSTALLATION_ID);
+  } catch (err) {
+    reasons.push(err?.message || "GITHUB_INSTALLATION_ID is invalid");
   }
 
   const pemErr = await validatePrivateKeyPem(env?.GITHUB_APP_PRIVATE_KEY);
   if (pemErr) reasons.push(pemErr);
 
-  if (!isNonEmptyString(env?.OAUTH_SIGNING_KEY)) {
-    reasons.push("OAUTH_SIGNING_KEY is missing");
-  }
+  const signingKeyErr = await validateOAuthSigningKey(env?.OAUTH_SIGNING_KEY);
+  if (signingKeyErr) reasons.push(signingKeyErr);
 
   const pwErr = validatePasswordHashFormat(env?.MCP_OAUTH_PASSWORD_HASH);
   if (pwErr) reasons.push(pwErr);

@@ -23,7 +23,7 @@ Prepare the following items before configuring your Worker (you never need crede
 2. **A GitHub App** with **Read and write** repository permissions for **Contents**, **Issues**, and **Pull requests**, installed only on the repositories you plan to connect. Keep its **App ID** (`GITHUB_APP_ID`) and downloaded **private key PEM** (`GITHUB_APP_PRIVATE_KEY`).
 3. **OAuth secrets** (generated locally — keep them out of Git, URLs, and logs):
    - `OAUTH_SIGNING_KEY`: a long random secret (`openssl rand -hex 32`).
-   - `MCP_OAUTH_PASSWORD_HASH`: an admin password hash (`<= 50000` PBKDF2 iterations for Worker CPU limits):
+   - `MCP_OAUTH_PASSWORD_HASH`: an admin password hash (`pbkdf2_sha256`, `1000`–`50000` iterations, `>= 16`-byte salt, `32`-byte SHA-256 verifier, standard padded Base64):
      ```sh
      python3 - <<'EOF'
      import hashlib, os, base64, getpass
@@ -203,10 +203,10 @@ Both `/healthz` (`{"ok":true}`) and `/readyz` (`{"ready":true}` or HTTP `503` `{
 
 | Symptom | Likely cause | What to check / fix |
 | --- | --- | --- |
-| `GET /readyz` returns HTTP `503` `{"ready":false}` | One or more required core secrets or selected-backend secrets are missing or malformed. | Verify all 5 core secrets (`WORKSPACE_DIR`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `OAUTH_SIGNING_KEY`, `MCP_OAUTH_PASSWORD_HASH`) and the secrets for your chosen backend (`INSTABOX_API_KEY` + `INSTABOX_MACHINE_ID`, or `RUNNER_URL` + `RUNNER_TOKEN`). Check that `WORKSPACE_DIR` is a normalized absolute path, `MCP_OAUTH_PASSWORD_HASH` uses `<= 50000` iterations, `GITHUB_APP_PRIVATE_KEY` is an importable RSA private key PEM (`RSA PRIVATE KEY` or PKCS#8 `PRIVATE KEY`), and `RUNNER_URL` / `INSTABOX_API_BASE` are `http://` or `https://` base URLs without query strings or fragments. |
-| OAuth (`/oauth/register`, `/oauth/authorize`, `/oauth/approve`, `/oauth/token`) or `/mcp/<workspace>` returns HTTP `503` | The Worker is not ready (`GET /readyz` is `503`). Protected operations fail closed even if a client holds a previously issued token. | Complete runtime secret setup and confirm `GET /readyz` returns HTTP `200` `{"ready":true}`. |
+| `GET /readyz` returns HTTP `503` `{"ready":false}` | One or more required core secrets, optional-when-set secrets, or selected-backend secrets are missing or malformed. | Verify all 5 core secrets (`WORKSPACE_DIR`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `OAUTH_SIGNING_KEY`, `MCP_OAUTH_PASSWORD_HASH`) and the secrets for your chosen backend (`INSTABOX_API_KEY` + `INSTABOX_MACHINE_ID`, or `RUNNER_URL` + `RUNNER_TOKEN`). Check that `WORKSPACE_DIR` is a normalized absolute path with no leading/trailing whitespace or control characters; `GITHUB_APP_ID` is a positive numeric App ID or GitHub App Client ID (`Iv1.*` / `Iv23li*`); `MCP_OAUTH_PASSWORD_HASH` uses `pbkdf2_sha256` with `1000`–`50000` iterations, a `>= 16`-byte salt, and a `32`-byte SHA-256 verifier in canonical padded Base64 (regenerate with the command above if an older non-standard hash fails); `GITHUB_APP_PRIVATE_KEY` is an importable RSA private key PEM (`RSA PRIVATE KEY` or PKCS#8 `PRIVATE KEY`); `GITHUB_INSTALLATION_ID` (when set) is a positive integer; `RUNNER_TOKEN` / `INSTABOX_API_KEY` are printable ASCII without whitespace or control characters; and `RUNNER_URL` / `INSTABOX_API_BASE` are `http://` or `https://` base URLs without credentials (userinfo), query strings, or fragments. |
+| OAuth (`/oauth/register`, `/oauth/authorize`, `/oauth/approve`, `/oauth/token`) or `/mcp/<workspace>` returns HTTP `503` | The Worker is not ready (`GET /readyz` is `503`) because core or backend secrets are missing or invalid. Protected operations fail closed even if a client holds a previously issued token. | Complete runtime secret setup and confirm `GET /readyz` returns HTTP `200` `{"ready":true}`. |
 | `POST /mcp/<workspace>` or `/.well-known/oauth-protected-resource/mcp/<workspace>` returns HTTP `404` | The `<workspace>` ID in the URL does not match a key in `WORKSPACES_JSON` (or you called `/mcp` without `/<workspace>` on `*.workers.dev`). | Check the workspace keys in `WORKSPACES_JSON` (lowercase alphanumeric/hyphens) and use `https://<worker>.<subdomain>.workers.dev/mcp/<workspace-id>`. |
-| `GET /healthz` returns HTTP `500` `{"error":"server_error"}` | `WORKSPACES_JSON`, `MAIN_HOST`, or `WORKBENCH_HOME` is syntactically invalid. | Validate `WORKSPACES_JSON` with `jq .`, ensure `MAIN_HOST` is a bare hostname (no `https://` or path), and ensure `WORKBENCH_HOME` is an absolute path without `..`. |
+| `GET /healthz` (and non-`/readyz` routes) return HTTP `500` `{"error":"server_error"}` while `GET /readyz` returns `503` | `WORKSPACES_JSON`, `MAIN_HOST`, or `WORKBENCH_HOME` is syntactically invalid. | Validate `WORKSPACES_JSON` with `jq .`, ensure `MAIN_HOST` is a bare hostname (no `https://` or path), and ensure `WORKBENCH_HOME` is an absolute path without `..`. |
 | Tool call fails with `workspace <id> is not configured yet` | The workspace entry has `repoOwner: null` / `repoName: null` (for example the built-in `project-b` placeholder). | Set `repoOwner` and `repoName` in `WORKSPACES_JSON` and install your GitHub App on that repository. |
 | Tool call fails with GitHub installation or auth error | GitHub App is not installed on the target repository owner, or `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` do not match. | Install the GitHub App on the target repository with Read & write permissions for Contents, Issues, and Pull requests, and verify `GITHUB_APP_ID` matches the key's App. |
 
@@ -239,20 +239,20 @@ The local/self-hosted runner (`runner/server.mjs`) is a **privileged, trusted si
 | Secret | Required at runtime | Description |
 | --- | --- | --- |
 | `WORKSPACE_DIR` | Yes (core) | Default fallback working directory on the execution host (normalized absolute POSIX path, e.g. `/data/home/workspaces/project-a` or `/home/runner/workbench/workspaces/project-a`). |
-| `GITHUB_APP_ID` | Yes (core) | GitHub App ID. |
+| `GITHUB_APP_ID` | Yes (core) | Positive numeric GitHub App ID (or GitHub App Client ID such as `Iv1.*` / `Iv23li*`). |
 | `GITHUB_APP_PRIVATE_KEY` | Yes (core) | GitHub App private key PEM (PKCS#1, PKCS#8, `\n`-escaped, or base64-encoded PEM). |
 | `OAUTH_SIGNING_KEY` | Yes (core) | Long random HMAC secret for signing OAuth tokens. Rotate to revoke all sessions. |
-| `MCP_OAUTH_PASSWORD_HASH` | Yes (core) | Admin password hash (`pbkdf2_sha256:10000:<salt_b64>:<hash_b64>`, `<= 50000` iterations). |
+| `MCP_OAUTH_PASSWORD_HASH` | Yes (core) | Admin password hash (`pbkdf2_sha256:10000:<salt_b64>:<hash_b64>`, `1000`–`50000` iterations, `>= 16`-byte salt, `32`-byte SHA-256 verifier, canonical padded Base64). |
 | `EXECUTION_BACKEND` | Optional | Execution backend: `instabox` or `local`. Auto-detects `instabox` when InstaBox secrets are set, or `local` when only `RUNNER_URL` is set; fails closed on invalid values. |
-| `INSTABOX_API_KEY` | Conditional (`instabox`) | InstaBox API key (required only when using the `instabox` backend). |
-| `INSTABOX_MACHINE_ID` | Conditional (`instabox`) | Target InstaBox machine ID (required only when using the `instabox` backend). |
-| `INSTABOX_API_BASE` | Optional (`instabox`) | InstaBox API base URL override (defaults to `https://api.instabox.sh`). |
-| `RUNNER_URL` | Conditional (`local`) | Base URL of the local / self-hosted runner (required only when using the `local` backend, e.g. `https://runner.example.com`). |
-| `RUNNER_TOKEN` | Conditional (`local`) | Bearer token matching the runner's `RUNNER_TOKEN_FILE` or `RUNNER_TOKEN` (required only when using the `local` backend). |
+| `INSTABOX_API_KEY` | Conditional (`instabox`) | InstaBox API key (required only when using the `instabox` backend; printable ASCII without whitespace). |
+| `INSTABOX_MACHINE_ID` | Conditional (`instabox`) | Target InstaBox machine ID (required only when using the `instabox` backend; printable ASCII path segment). |
+| `INSTABOX_API_BASE` | Optional (`instabox`) | InstaBox API base URL override (defaults to `https://api.instabox.sh`; must not include credentials, query strings, or fragments). |
+| `RUNNER_URL` | Conditional (`local`) | Base URL of the local / self-hosted runner (required only when using the `local` backend, e.g. `https://runner.example.com`; must not include credentials, query strings, or fragments). |
+| `RUNNER_TOKEN` | Conditional (`local`) | Bearer token matching the runner's `RUNNER_TOKEN_FILE` or `RUNNER_TOKEN` (required only when using the `local` backend; printable ASCII without whitespace). |
 | `WORKBENCH_HOME` | Optional | Base directory on the execution host (defaults to `/data/home`). Workspace clones default to `<WORKBENCH_HOME>/workspaces/<id>`. |
 | `WORKSPACES_JSON` | Optional | JSON map of workspaces (see example below). Falls back to built-in `project-a` / `project-b` examples when unset; fails closed on invalid JSON or missing required fields. |
 | `MAIN_HOST` | Optional | Bare main hostname (e.g. `workbench.example.com`). Derived from the request `Host` when unset; not needed on `*.workers.dev`. |
-| `GITHUB_INSTALLATION_ID` | Optional | GitHub App installation ID (auto-discovered by repository owner when omitted). |
+| `GITHUB_INSTALLATION_ID` | Optional | Positive numeric GitHub App installation ID (auto-discovered by repository owner when omitted). |
 | `CF_API_TOKEN` | Conditional (`profile.cf`) | Scoped Cloudflare API token, required only when a workspace sets `profile.cf = true`. |
 | `CF_ACCOUNT_ID` | Conditional (`profile.cf`) | Cloudflare account ID for workspaces with `profile.cf = true`. |
 
@@ -274,7 +274,7 @@ The local/self-hosted runner (`runner/server.mjs`) is a **privileged, trusted si
       "relay": true,
       "cf": true,
       "charterFile": "AGENTS.md",
-      "mapFile": "docs/MAP.md",
+      "mapFile": "docs/ARCHITECTURE.md",
       "relayTerms": {
         "relayHeadings": ["Current relay"],
         "crossHeadings": ["Cross-issue todo"],
