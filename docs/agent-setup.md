@@ -17,6 +17,7 @@ For a new `workers.dev` deployment, check that the production URL is enabled. Ha
 | --- | --- |
 | `/healthz` returns `200 {"ok":true}` | The Worker is live. Check readiness. |
 | Cloudflare returns HTTP 500 with error 1101 | Pause setup. Have the user inspect the Worker exception privately. See [issue #17](https://github.com/soldcoin/workbench-mcp/issues/17). |
+| `/healthz` returns `500 {"error":"server_error"}` and `/readyz` returns `503 {"ready":false}` | The Worker returned JSON. Have the user privately check the format of `WORKSPACES_JSON`, `MAIN_HOST` and `WORKBENCH_HOME` using the [troubleshooting table](../README.md#troubleshooting-missing-configuration). |
 | `/readyz` returns `503 {"ready":false}` | This is expected before configuration. Set up missing entries below or recheck existing settings. |
 | `/readyz` returns `200 {"ready":true}` | Confirm the target is in `WORKSPACES_JSON`. If so, [connect and verify](#connect-and-verify). Otherwise, [add a workspace](../README.md#adding-a-workspace). |
 
@@ -29,6 +30,7 @@ Use placeholders in chat. Never request, read, or repeat passwords, keys, tokens
 1. Help the user choose **one** execution host. Check for Node.js 20+, Bash, Git and Python 3. Only show the settings for the selected host.
    - **InstaBox** uses `INSTABOX_API_KEY` and `INSTABOX_MACHINE_ID`. The default home directory is `/data/home`.
    - **Self-hosted** needs a dedicated non-root Linux or macOS environment. Commands have the host user's privileges. Review the [runner setup](../README.md#starting-the-local--self-hosted-runner) before exposing it over HTTPS. Use `RUNNER_URL`, a matching `RUNNER_TOKEN`, and `WORKBENCH_HOME` equal to the runner's absolute `RUNNER_ROOT`.
+     Set `EXECUTION_BACKEND=local` explicitly and leave `INSTABOX_*` unset. With automatic selection, even a leftover placeholder in `INSTABOX_API_KEY` or `INSTABOX_MACHINE_ID` takes precedence over `RUNNER_URL`. Readiness can pass with the wrong backend selected.
 2. Guide the user through the [prerequisites](../README.md#before-you-deploy-prerequisites). Limit the GitHub App installation to the target repository with read and write access to Contents, Issues and Pull requests. The user supplies `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` privately and generates `OAUTH_SIGNING_KEY` and `MCP_OAUTH_PASSWORD_HASH` locally using the README commands. The admin password stays with the user.
 3. Help the user adapt the following `WORKSPACES_JSON` example privately. Replace the repository owner, name, default branch and Git author details. The key `project-a` is the workspace ID used in the connector URL. For an existing registry, **merge** the new entry locally and preserve the others. The light profile needs no Cloudflare API token.
 

@@ -92,7 +92,7 @@ In the Cloudflare dashboard, open **Workers & Pages** -> your Worker -> **Settin
   - `MCP_OAUTH_PASSWORD_HASH`
 - **Your chosen execution backend's secrets** (only one set is needed):
   - **Option A (InstaBox)**: `INSTABOX_API_KEY`, `INSTABOX_MACHINE_ID` (optional: `EXECUTION_BACKEND=instabox`, `INSTABOX_API_BASE`).
-  - **Option B (Local / self-hosted runner)**: `RUNNER_URL`, `RUNNER_TOKEN`, `WORKBENCH_HOME` (optional: `EXECUTION_BACKEND=local`).
+  - **Option B (Local / self-hosted runner)**: `RUNNER_URL`, `RUNNER_TOKEN`, `WORKBENCH_HOME`. We recommend setting `EXECUTION_BACKEND=local` explicitly and leaving `INSTABOX_*` unset to prevent accidental selection of InstaBox.
 - **Your workspace registry** (`WORKSPACES_JSON`): define your real repositories (see [`WORKSPACES_JSON` example](#workspaces_json-example)). Never commit real repository configs to Git.
 - **Optional secrets**: `GITHUB_INSTALLATION_ID` (auto-discovered by repository owner when omitted), `MAIN_HOST` (not needed on `workers.dev`), and `CF_API_TOKEN` / `CF_ACCOUNT_ID` (only for workspaces with `profile.cf = true`).
 

@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { REQUIRED_CORE_SECRETS } from "../src/config.js";
+import { resolveExecutionBackend } from "../src/executor.js";
 import { handleRequest } from "../src/index.js";
 import { toolsForWorkspace } from "../src/tools.js";
 import { resolveWorkspaceRoute } from "../src/workspaces.js";
@@ -33,6 +34,33 @@ test("the agent guide matches the unconfigured Worker's responses and required s
     assert.ok(row?.includes(`${response.status} ${await response.text()}`), path);
   }
   for (const name of REQUIRED_CORE_SECRETS) assert.ok(guide.includes(`\`${name}\``), name);
+});
+
+test("the self-hosted recommendation overrides leftover InstaBox placeholders", () => {
+  const backend = guide.match(/\bEXECUTION_BACKEND=(\w+)/)?.[1];
+  assert.equal(backend, "local");
+  for (const key of ["INSTABOX_API_KEY", "INSTABOX_MACHINE_ID"]) {
+    const env = { RUNNER_URL: "https://runner.example.com", [key]: "placeholder" };
+    assert.equal(resolveExecutionBackend(env), "instabox");
+    assert.equal(resolveExecutionBackend({ ...env, EXECUTION_BACKEND: backend }), "local");
+  }
+});
+
+test("the guide separates malformed configuration responses from Cloudflare 1101", async () => {
+  const rows = guide.split("\n").filter((line) => line.startsWith("| "));
+  assert.ok(rows.some((line) => line.includes("1101") && line.includes("Cloudflare")));
+  const row = rows.find((line) => line.includes('{"error":"server_error"}'));
+  assert.ok(row?.includes("#troubleshooting-missing-configuration"));
+  assert.doesNotMatch(row, /1101/);
+  const invalid = { WORKSPACES_JSON: "{", MAIN_HOST: "https://example.com", WORKBENCH_HOME: "relative" };
+  for (const [key, value] of Object.entries(invalid)) {
+    assert.ok(row.includes(key), key);
+    for (const [path, status] of [["/healthz", 500], ["/readyz", 503]]) {
+      const response = await handleRequest(new Request(`https://worker.example.workers.dev${path}`), { [key]: value });
+      assert.equal(response.status, status);
+      assert.ok(row.includes(`${status} ${await response.text()}`), `${key} ${path}`);
+    }
+  }
 });
 
 test("the guide's light workspace resolves under the default and self-hosted home directories", () => {

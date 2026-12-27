@@ -29,6 +29,7 @@ INSTABOX_MACHINE_ID=replace-with-your-instabox-machine-id
 # INSTABOX_API_BASE=https://api.instabox.sh
 
 # Option B: Local / self-hosted execution backend
+# Set EXECUTION_BACKEND=local and comment out the INSTABOX_* examples above.
 # Note: the local runner is a privileged single-operator service (not an OS sandbox).
 # Run it in a dedicated non-root VM, container, or isolated account.
 # EXECUTION_BACKEND=local
