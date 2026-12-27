@@ -210,6 +210,26 @@ Both `/healthz` (`{"ok":true}`) and `/readyz` (`{"ready":true}` or HTTP `503` `{
 | Tool call fails with `workspace <id> is not configured yet` | The workspace entry has `repoOwner: null` / `repoName: null` (for example the built-in `project-b` placeholder). | Set `repoOwner` and `repoName` in `WORKSPACES_JSON` and install your GitHub App on that repository. |
 | Tool call fails with GitHub installation or auth error | GitHub App is not installed on the target repository owner, or `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` do not match. | Install the GitHub App on the target repository with Read & write permissions for Contents, Issues, and Pull requests, and verify `GITHUB_APP_ID` matches the key's App. |
 
+### Existing connectors return 503 after an upgrade
+
+The readiness check runs **before** OAuth token verification and MCP requests. A previously working refresh token can therefore receive a 503 even when its signature is valid. Reconnecting cannot clear a configuration failure.
+
+From a trusted checkout with the same validators as the affected Worker, run this offline with Node.js 22+ and an existing protected JSON input outside the repository. No package installation, network access or Cloudflare login is needed.
+
+```sh
+node scripts/check-readiness.mjs < /secure/path/worker-bindings.json
+```
+
+Use a single JSON object mapping binding names to their exact string values. Include the five core settings, the selected backend's settings and any configured optional settings used by readiness. Omit unrelated credentials such as Cloudflare API tokens. Keep IDs as strings and `WORKSPACES_JSON` as a JSON-encoded string. Preserve whitespace and newlines. You can pipe the same JSON directly from a trusted local secret manager. Keep values out of shell history, chat, issues and CI.
+
+- Exit **0** prints `[]`. The local configuration passes. This cannot verify the deployed bindings, remote credentials or backend connectivity.
+- Exit **1** prints field names and fixed categories only, for example `[{"field":"MCP_OAUTH_PASSWORD_HASH","category":"invalid_hash"}]`. Use the table above and rerun after correcting the indicated settings locally.
+- Exit **2** indicates invalid input or a failed check. Do not share the input or raw validator errors. If the exact local configuration is unavailable or passes while the Worker fails, binding names and HTTP status alone cannot identify the field. Request an authorized private check of the effective bindings for the affected version.
+
+For example, the previous password verifier could accept a 15-byte salt. The documented generator uses 16 bytes. If the hash is rejected, use the [password hash instructions](#before-you-deploy-prerequisites) with the same admin password to replace only that hash. Keep `OAUTH_SIGNING_KEY` **byte-for-byte identical**, including any leading or trailing whitespace. Changing it revokes existing sessions.
+
+After an authorized correction, check `/readyz` for 200, then use an existing connector to refresh, list tools and call `health_check` on the intended workspace. An expired or revoked token can still require a new login.
+
 ## Execution trust boundary (Local / self-hosted runner)
 
 The local/self-hosted runner (`runner/server.mjs`) is a **privileged, trusted single-operator execution service**. It is **not** a multi-tenant sandbox and does **not** provide OS-level process or filesystem isolation.

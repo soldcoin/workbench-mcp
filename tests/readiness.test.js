@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { generateKeyPairSync, pbkdf2Sync } from "node:crypto";
+import { createHmac, generateKeyPairSync, pbkdf2Sync } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { handleRequest } from "../src/index.js";
 import {
@@ -1320,5 +1320,122 @@ test("source and bundled Worker match across both backends and all three routing
     await new Promise((resolve) => instaboxServer.close(resolve));
     fs.rmSync(buildTmp, { recursive: true, force: true });
     fs.rmSync(runnerRoot, { recursive: true, force: true });
+  }
+});
+
+function diagnoseInput(input, expectedStatus) {
+  const result = spawnSync(process.execPath, ["scripts/check-readiness.mjs"], {
+    cwd: REPO_ROOT,
+    input,
+    encoding: "utf8",
+  });
+  assert.equal(result.status, expectedStatus);
+  assert.equal(result.stderr, "");
+  return JSON.parse(result.stdout);
+}
+
+test("offline readiness check emits only fixed field and category pairs, even for malformed input", () => {
+  for (const input of ["", Buffer.from([0xff]), '{"secret-canary":', "null", "[]", '"secret-canary"']) {
+    assert.deepEqual(diagnoseInput(input, 2), [{ field: "INPUT", category: "invalid_input" }]);
+  }
+  const canary = "private-canary";
+  const env = {
+    ...INSTABOX_ENV,
+    [canary]: canary,
+    WORKSPACES_JSON: JSON.stringify({ [canary]: {} }),
+    MAIN_HOST: "https://" + canary,
+    GITHUB_APP_PRIVATE_KEY: TEST_PEM_PKCS8.replaceAll("PRIVATE KEY", "CANARY KEY"),
+    EXECUTION_BACKEND: canary,
+  };
+  assert.deepEqual(diagnoseInput(JSON.stringify(env), 1), [
+    { field: "WORKSPACES_JSON", category: "invalid" },
+    { field: "MAIN_HOST", category: "invalid" },
+    { field: "GITHUB_APP_PRIVATE_KEY", category: "key_import_failed" },
+    { field: "EXECUTION_BACKEND", category: "invalid" },
+  ]);
+});
+
+test("offline readiness check follows the selected backend and isolates configuration errors", () => {
+  for (const env of [INSTABOX_ENV, { ...LOCAL_ENV, INSTABOX_API_KEY: "unused value" }]) {
+    assert.deepEqual(diagnoseInput(JSON.stringify(env), 0), []);
+  }
+  const local = {
+    ...LOCAL_ENV, EXECUTION_BACKEND: undefined, WORKBENCH_HOME: "relative",
+    WORKSPACE_DIR: "/", GITHUB_APP_ID: 123456, GITHUB_INSTALLATION_ID: "0",
+    RUNNER_URL: "https://runner.example.com/?private", RUNNER_TOKEN: undefined,
+  };
+  assert.deepEqual(diagnoseInput(JSON.stringify(local), 1), [
+    { field: "WORKBENCH_HOME", category: "invalid" },
+    { field: "WORKSPACE_DIR", category: "invalid" },
+    { field: "GITHUB_APP_ID", category: "invalid_type" },
+    { field: "GITHUB_INSTALLATION_ID", category: "invalid" },
+    { field: "RUNNER_URL", category: "invalid" },
+    { field: "RUNNER_TOKEN", category: "missing" },
+  ]);
+  const box = {
+    ...INSTABOX_ENV, OAUTH_SIGNING_KEY: " ", INSTABOX_API_KEY: "bad header",
+    INSTABOX_MACHINE_ID: "a/b", INSTABOX_API_BASE: "bad-url",
+    MCP_OAUTH_PASSWORD_HASH: makePasswordHash(TEST_ADMIN_PASSWORD, { saltBytes: 15 }),
+  };
+  assert.deepEqual(diagnoseInput(JSON.stringify(box), 1), [
+    { field: "OAUTH_SIGNING_KEY", category: "missing" },
+    { field: "MCP_OAUTH_PASSWORD_HASH", category: "invalid_hash" },
+    { field: "INSTABOX_API_KEY", category: "invalid" },
+    { field: "INSTABOX_MACHINE_ID", category: "invalid" },
+    { field: "INSTABOX_API_BASE", category: "invalid" },
+  ]);
+});
+
+// Independently reproduce the 36d259d wire format. Using today's signBlob
+// here would let a symmetric change to signing and verification go unnoticed.
+function legacyToken(key, typ, resource) {
+  const body = Buffer.from(JSON.stringify({
+    typ, scope: "mcp", resource, workspace: "project-a", jti: "fixture",
+    exp: Math.floor(Date.now() / 1000) + 3600,
+  })).toString("base64url");
+  return body + "." + createHmac("sha256", Buffer.from(key, "utf8")).update(body).digest("base64url");
+}
+
+test("legacy access and refresh tokens survive a configuration repair with unchanged key bytes", async () => {
+  const key = "  synthetic signing key with edge whitespace\n";
+  const oldHash = makePasswordHash(TEST_ADMIN_PASSWORD, { saltBytes: 15 });
+  for (const backend of [INSTABOX_ENV, LOCAL_ENV]) {
+    for (const origin of [WORKERS_DEV_ORIGIN, CUSTOM_MAIN_ORIGIN, CUSTOM_HOST_ORIGIN]) {
+      const resource = origin + (origin === CUSTOM_HOST_ORIGIN ? "/mcp" : "/mcp/project-a");
+      const env = {
+        ...backend,
+        OAUTH_SIGNING_KEY: key,
+        MAIN_HOST: origin === WORKERS_DEV_ORIGIN ? undefined : "workbench.example.com",
+        GITHUB_INSTALLATION_ID: "1234567",
+        GITHUB_APP_PRIVATE_KEY: backend === LOCAL_ENV ? btoa(TEST_PEM_PKCS8) : TEST_PEM_PKCS1,
+      };
+      const access = legacyToken(key, "access", resource);
+      const refresh = legacyToken(key, "refresh", resource);
+      const list = (settings, token) => handleRequest(new Request(resource, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      }), settings);
+      const renew = (settings) => handleRequest(new Request(origin + "/oauth/token", {
+        method: "POST",
+        body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refresh }),
+      }), settings);
+
+      const blocked = { ...env, MCP_OAUTH_PASSWORD_HASH: oldHash };
+      assert.equal((await list(blocked, access)).status, 503);
+      assert.equal((await renew(blocked)).status, 503);
+
+      assert.equal((await list(env, access)).status, 200);
+      const renewed = await renew(env);
+      assert.equal(renewed.status, 200);
+      const { access_token } = await renewed.json();
+      const discovery = await list(env, access_token);
+      assert.equal(discovery.status, 200);
+      assert.ok((await discovery.json()).result.tools.some((tool) => tool.name === "health_check"));
+
+      const changed = { ...env, OAUTH_SIGNING_KEY: key.trim() };
+      assert.equal((await list(changed, access)).status, 401);
+      assert.equal((await renew(changed)).status, 400);
+    }
   }
 });
