@@ -48,13 +48,10 @@ export default defineConfig(({ mode, isPreview }) => ({
     ...(customDomains.length > 0 ? { domains: customDomains } : {}),
     workersDev,
     observability: { enabled: true },
-    // Runtime secrets are intentionally NOT declared for production or preview
-    // builds: Cloudflare's Deploy to Cloudflare wizard skips setup-page secret
-    // prompts for `cf` projects, and `cf deploy` rejects a brand-new Worker
-    // when secrets.required is non-empty. Instead, src/config.js enforces all
-    // five core secrets (WORKSPACE_DIR, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY,
-    // OAUTH_SIGNING_KEY, MCP_OAUTH_PASSWORD_HASH) plus the selected execution
-    // backend's secrets fail-closed at runtime (/readyz, OAuth, and MCP).
+    // Omit production and preview secret bindings so a new Worker can publish
+    // without preconfigured secrets, even when the wizard shows template fields.
+    // src/config.js checks the five core secrets and selected backend at
+    // runtime for /readyz and protected OAuth and MCP operations.
     // `cf deploy` preserves existing remote Worker secrets across redeploys
     // (`keepSecrets: true`). See README.md and .dev.vars.example.
     ...(mode === "development" && !isPreview ? { env: devLocalBindings } : {}),
