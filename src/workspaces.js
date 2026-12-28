@@ -554,11 +554,17 @@ export function assertWorktreeSlug(slug) {
 }
 
 // Root dir for a worktree of `ws`. location "internal" (default):
-// <clone>/.worktrees/<slug> — Node module resolution walks up to the main
-// clone's node_modules, so dependencies are shared (fine while
-// package.json rarely changes). location "external":
-// /data/home/workspaces/.worktrees/<workspace>/<slug> — fully separate tree; needs its
-// own dependency install, the escape hatch for dependency-changing tasks.
+// <clone>/.worktrees/<slug> — Node's ancestor module resolution walks up to
+// the main clone's node_modules, which does not satisfy tools that inspect
+// project-local node_modules (such as cf build); run npm ci in the worktree
+// when local dependencies are required. location "external":
+// <WORKBENCH_HOME>/workspaces/.worktrees/<workspace>/<slug> (default
+// /data/home/workspaces/.worktrees/<workspace>/<slug>) — separate tree outside
+// the main clone so Node does not fall back to the main clone's node_modules.
+// Node still searches shared ancestor directories above the external worktree
+// (e.g. <WORKBENCH_HOME>/workspaces/node_modules), so strict isolation still
+// depends on clean parent directories; recommended when a branch changes
+// package.json/package-lock.json.
 export function worktreeRootDir(ws, slug, location = "internal", env) {
   assertWorktreeSlug(slug);
   if (location === "internal") return `${ws.cloneDir}/.worktrees/${slug}`;

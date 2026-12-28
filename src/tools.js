@@ -298,7 +298,11 @@ const BASE_TOOLS = [
       type: "object",
       properties: {
         worktree: { type: "string", description: "Worktree slug to remove, e.g. issue-42" },
-        worktree_location: { type: "string", enum: ["internal", "external"], description: "Where the worktree lives (default internal)" },
+        worktree_location: {
+          type: "string",
+          enum: ["internal", "external"],
+          description: "Where the worktree lives: internal (<repo>/.worktrees/<slug>, default) or external (<WORKBENCH_HOME>/workspaces/.worktrees/<workspace>/<slug>)",
+        },
         force: { type: "boolean", description: "Force removal even if dirty (default false)" },
       },
       required: ["worktree"],
@@ -314,7 +318,12 @@ const WORKTREE_PROP = {
 const WORKTREE_LOCATION_PROP = {
   type: "string",
   enum: ["internal", "external"],
-  description: "Worktree location: internal = <repo>/.worktrees/<slug> (default, shares node_modules), external = /data/home/worktrees/<workspace>/<slug> (separate tree)",
+  description:
+    "Worktree location: internal = <repo>/.worktrees/<slug> (default; Node ancestor resolution can find the primary clone's node_modules, " +
+    "but tools inspecting project-local node_modules such as cf build still require running npm ci in the worktree), " +
+    "external = <WORKBENCH_HOME>/workspaces/.worktrees/<workspace>/<slug> (separate tree outside the primary clone so Node will not fall back to the primary clone's node_modules; " +
+    "Node still searches shared ancestor directories above the external worktree, so keep parent directories free of node_modules/config files when strict isolation matters; " +
+    "recommended when changing package.json/package-lock.json)",
 };
 const WORKTREE_TOOLS = new Set([
   "workspace_status", "start_task", "task_context", "health_check", "exec",
