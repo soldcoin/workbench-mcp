@@ -57,21 +57,41 @@ async function createTarballPackage(stagingDir, vendorDir, name, version, export
 }
 
 async function createWorktreeFixture() {
+  // Resolve Python while the caller's HOME and version-manager environment
+  // are still intact (e.g. Cloudflare Workers Builds uses asdf shims).
+  const pythonExecutable = runCmd("python3", ["-c", "import sys; print(sys.executable)"]).trim();
+  assert.ok(path.isAbsolute(pythonExecutable), "expected an absolute Python executable");
   const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-worktree-deps-"));
   const stagingDir = path.join(rootDir, "staging");
   const bareDir = path.join(rootDir, "origin.git");
   const binDir = path.join(rootDir, "bin");
   const homeDir = path.join(rootDir, "home");
+  const shimDir = path.join(rootDir, "shims");
   const cloneDir = path.join(rootDir, "workspaces", "demo");
 
   await fs.mkdir(stagingDir, { recursive: true });
   await fs.mkdir(binDir, { recursive: true });
   await fs.mkdir(homeDir, { recursive: true });
+  await fs.mkdir(shimDir, { recursive: true });
+  // Keep a failing shim ahead of the inherited PATH to reproduce the CI
+  // failure in every run. The fixture-local wrapper must shadow it, without
+  // requiring the runner to inherit extra environment variables.
+  await fs.writeFile(
+    path.join(shimDir, "python3"),
+    "#!/bin/sh\necho 'Python shim unavailable in fixture HOME' >&2\nexit 127\n",
+    { mode: 0o755 },
+  );
+  const quotedPython = "'" + pythonExecutable.replaceAll("'", "'\\''") + "'";
+  await fs.writeFile(
+    path.join(binDir, "python3"),
+    `#!/bin/sh\nexec ${quotedPython} "$@"\n`,
+    { mode: 0o755 },
+  );
   await fs.mkdir(path.dirname(cloneDir), { recursive: true });
   const nodeBinDir = path.dirname(process.execPath);
   await fs.writeFile(
     path.join(homeDir, ".profile"),
-    `export PATH=${JSON.stringify(`${binDir}:${nodeBinDir}:${process.env.PATH || ""}`)}:"$PATH"\n`,
+    `export PATH=${JSON.stringify(`${binDir}:${shimDir}:${nodeBinDir}:${process.env.PATH || ""}`)}:"$PATH"\n`,
     "utf8",
   );
 
@@ -177,7 +197,7 @@ console.log("local-build-ok");
   const server = createRunnerServer({
     token: "wt-deps-runner-token",
     rootDir,
-    baseEnv: { ...process.env, HOME: homeDir, PATH: `${binDir}:${process.env.PATH || ""}` },
+    baseEnv: { ...process.env, HOME: homeDir, PATH: `${binDir}:${shimDir}:${nodeBinDir}:${process.env.PATH || ""}` },
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
