@@ -321,8 +321,9 @@ const WORKTREE_LOCATION_PROP = {
   description:
     "Worktree location: internal = <repo>/.worktrees/<slug> (default; Node ancestor resolution can find the primary clone's node_modules, " +
     "but tools inspecting project-local node_modules such as cf build still require running npm ci in the worktree), " +
-    "external = <WORKBENCH_HOME>/workspaces/.worktrees/<workspace>/<slug> (separate tree with no ancestor node_modules lookup; " +
-    "recommended when changing package.json/package-lock.json or needing full dependency isolation)",
+    "external = <WORKBENCH_HOME>/workspaces/.worktrees/<workspace>/<slug> (separate tree outside the primary clone so Node will not fall back to the primary clone's node_modules; " +
+    "Node still searches shared ancestor directories above the external worktree, so keep parent directories free of node_modules/config files when strict isolation matters; " +
+    "recommended when changing package.json/package-lock.json)",
 };
 const WORKTREE_TOOLS = new Set([
   "workspace_status", "start_task", "task_context", "health_check", "exec",

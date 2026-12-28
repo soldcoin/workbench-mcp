@@ -380,12 +380,12 @@ For end-to-end local testing without InstaBox, run `npm run runner` in a dedicat
 
 ## Worktrees
 
-Workbench MCP tools accept `worktree` (a slug such as `issue-42`) and `worktree_location` (`internal` or `external`) so parallel tasks stay isolated from the primary checkout:
+Workbench MCP tools accept `worktree` (a slug such as `issue-42`) and `worktree_location` (`internal` or `external`) so parallel tasks run in their own git working tree without modifying the primary checkout:
 
 - **`internal` (default)**: `<cloneDir>/.worktrees/<slug>`. Node.js ancestor resolution can walk up to the primary checkout's `node_modules/`, but tools that inspect project-local `node_modules/` directly (such as `cf build`) still require running `npm ci` inside the worktree.
-- **`external`**: `<WORKBENCH_HOME>/workspaces/.worktrees/<workspace>/<slug>` (default `/data/home/workspaces/.worktrees/<workspace>/<slug>`). Fully separate tree with no ancestor `node_modules/` lookup; use this when a branch changes `package.json` or `package-lock.json` or when full dependency isolation is needed.
+- **`external`**: `<WORKBENCH_HOME>/workspaces/.worktrees/<workspace>/<slug>` (default `/data/home/workspaces/.worktrees/<workspace>/<slug>`). Placed outside `<cloneDir>` so Node.js will not fall back to the primary checkout's `node_modules/`, making it the better choice when a branch changes `package.json` or `package-lock.json`. Node.js still searches shared ancestor directories above the external worktree (such as `<WORKBENCH_HOME>/workspaces/node_modules/`), so strict isolation also requires keeping shared parent directories free of `node_modules/` and stray config files.
 
-See [docs/worktrees.md](docs/worktrees.md) for selection criteria, verified `npm ci` and lockfile-change steps, and cleanup guidance.
+See [docs/worktrees.md](docs/worktrees.md) for ancestor resolution limits, selection criteria, verified `npm ci` and lockfile-change steps, and cleanup guidance.
 
 ## License
 
