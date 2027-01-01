@@ -9,7 +9,7 @@ import {
 } from "../src/github.js";
 import { DEFAULT_INSTABOX_API_BASE, normalizeMachineId } from "../src/instabox.js";
 import { importOAuthSigningKey, normalizeLogoUri, validatePasswordHash } from "../src/oauth.js";
-import { CONTROL_CHAR_RE, normalizeAbsolutePosixPath, normalizeHeaderSecret, normalizeHttpBaseUrl } from "../src/util.js";
+import { normalizeAbsolutePosixPath, normalizeHeaderSecret, normalizeHttpBaseUrl } from "../src/util.js";
 import { getWorkspaces, resolveHomeDir, resolveMainHost } from "../src/workspaces.js";
 
 async function diagnose(env) {
@@ -26,9 +26,10 @@ async function diagnose(env) {
     else if (typeof value !== "string") category = "invalid_type";
     else if (!value.trim()) {
       // Key importers treat all blank strings as missing. Other validators
-      // reject controls before checking for blank or defaulted values.
+      // reject control characters and non-ASCII whitespace before checking for
+      // blank or defaulted values, treating only ASCII space-only strings as empty.
       const key = field === "GITHUB_APP_PRIVATE_KEY" || field === "OAUTH_SIGNING_KEY";
-      if (key || !CONTROL_CHAR_RE.test(value)) category = "missing";
+      if (key || /^ *$/.test(value)) category = "missing";
     }
     issues.push({ field, category });
   }

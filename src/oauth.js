@@ -38,6 +38,7 @@ export const PASSWORD_HASH_MIN_SALT_BYTES = 16;
 export const PASSWORD_HASH_BYTES = 32;
 
 const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const LOGO_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const LOGO_HOST_RE =
   /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 const LOGO_IPV6_AUTHORITY_RE = /^\[[0-9a-fA-F:.]+\](?::[1-9]\d{0,4})?$/;
@@ -199,20 +200,24 @@ function oauthError(error, description, status = 400) {
 
 // Strict validator for the optional OAUTH_LOGO_URI override.
 // Under this Worker's policy, OAUTH_LOGO_URI must be a stable, public,
-// credential-free https:// URL (the entire URL is published verbatim in
-// unauthenticated OAuth discovery metadata). Validates raw syntax before URL
-// parsing so WHATWG URL normalization cannot silently repair missing slashes,
-// empty authorities, bare "@" userinfo, backslashes, or non-canonical hosts.
-// Returns null when unset/blank, or a normalized https:// URL string.
+// credential-free https:// URL with no query string or fragment (the entire
+// URL is published verbatim in unauthenticated OAuth discovery metadata; use a
+// versioned path for cache updates). Rejects ASCII C0/DEL and C1 control
+// characters anywhere (including otherwise blank values), trims only leading
+// and trailing ASCII spaces (treating space-only values as unset), and
+// validates raw syntax before URL parsing so WHATWG URL normalization cannot
+// silently repair missing slashes, empty authorities, bare "@" userinfo,
+// backslashes, or non-canonical hosts.
+// Returns null when unset/space-only, or a normalized https:// URL string.
 export function normalizeLogoUri(raw) {
   if (raw === undefined || raw === null) return null;
   if (typeof raw !== "string") {
     throw new Error("invalid OAUTH_LOGO_URI: expected an https:// URL string");
   }
-  if (CONTROL_CHAR_RE.test(raw)) {
+  if (LOGO_CONTROL_CHAR_RE.test(raw)) {
     throw new Error("invalid OAUTH_LOGO_URI: contains control characters");
   }
-  const trimmed = raw.trim();
+  const trimmed = raw.replace(/^ +| +$/g, "");
   if (!trimmed) return null;
   if (!/^https:\/\//i.test(trimmed)) {
     throw new Error("invalid OAUTH_LOGO_URI: must start with https://");
@@ -220,13 +225,13 @@ export function normalizeLogoUri(raw) {
   if (/[\s\\]/.test(trimmed)) {
     throw new Error("invalid OAUTH_LOGO_URI: must not contain whitespace or backslashes");
   }
-  if (trimmed.includes("#")) {
-    throw new Error("invalid OAUTH_LOGO_URI: must not include a URL fragment");
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    throw new Error("invalid OAUTH_LOGO_URI: must not include a query string or fragment");
   }
 
   const afterScheme = trimmed.slice("https://".length);
-  const delimIdx = afterScheme.search(/[/?#]/);
-  const rawAuthority = delimIdx === -1 ? afterScheme : afterScheme.slice(0, delimIdx);
+  const slashIdx = afterScheme.indexOf("/");
+  const rawAuthority = slashIdx === -1 ? afterScheme : afterScheme.slice(0, slashIdx);
   if (!rawAuthority) {
     throw new Error("invalid OAUTH_LOGO_URI: missing authority host");
   }
@@ -274,8 +279,8 @@ export function normalizeLogoUri(raw) {
   if (parsed.username || parsed.password) {
     throw new Error("invalid OAUTH_LOGO_URI: must not contain userinfo or embedded credentials");
   }
-  if (parsed.hash) {
-    throw new Error("invalid OAUTH_LOGO_URI: must not include a URL fragment");
+  if (parsed.search || parsed.hash) {
+    throw new Error("invalid OAUTH_LOGO_URI: must not include a query string or fragment");
   }
   if (!parsed.hostname) {
     throw new Error("invalid OAUTH_LOGO_URI: missing authority host");
@@ -293,7 +298,7 @@ export function normalizeLogoUri(raw) {
 
 // Resolve optional logo_uri for OAuth discovery metadata (OpenID Federation
 // §5.2.2). Under this Worker's policy, a valid OAUTH_LOGO_URI override is
-// advertised verbatim; an unset/blank override falls back to Google's
+// advertised verbatim; an unset/space-only override falls back to Google's
 // s2/favicons proxy; and a malformed override omits logo_uri rather than
 // failing discovery or disrupting OAuth/MCP traffic (caught locally by
 // normalizeLogoUri() and scripts/check-readiness.mjs).
