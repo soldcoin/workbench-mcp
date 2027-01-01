@@ -8,15 +8,16 @@ import {
   normalizeGitHubInstallationId,
 } from "../src/github.js";
 import { DEFAULT_INSTABOX_API_BASE, normalizeMachineId } from "../src/instabox.js";
-import { importOAuthSigningKey, validatePasswordHash } from "../src/oauth.js";
-import { CONTROL_CHAR_RE, normalizeAbsolutePosixPath, normalizeHeaderSecret, normalizeHttpBaseUrl } from "../src/util.js";
+import { importOAuthSigningKey, normalizeLogoUri, validatePasswordHash } from "../src/oauth.js";
+import { normalizeAbsolutePosixPath, normalizeHeaderSecret, normalizeHttpBaseUrl } from "../src/util.js";
 import { getWorkspaces, resolveHomeDir, resolveMainHost } from "../src/workspaces.js";
 
 async function diagnose(env) {
-  // Only the real gate can declare success. On failure, run its individual
-  // validators with fixed labels to locate errors without parsing messages.
+  // Only the real gate can declare readiness success, while optional
+  // non-blocking metadata overrides (such as OAUTH_LOGO_URI) are still
+  // diagnosed explicitly so operators get offline feedback without breaking
+  // live OAuth or MCP availability.
   const { ready, backend } = await validateRuntimeConfig(env);
-  if (ready) return [];
 
   const issues = [];
   function report(field, category = "invalid") {
@@ -25,9 +26,10 @@ async function diagnose(env) {
     else if (typeof value !== "string") category = "invalid_type";
     else if (!value.trim()) {
       // Key importers treat all blank strings as missing. Other validators
-      // reject controls before checking for blank or defaulted values.
+      // reject control characters and non-ASCII whitespace before checking for
+      // blank or defaulted values, treating only ASCII space-only strings as empty.
       const key = field === "GITHUB_APP_PRIVATE_KEY" || field === "OAUTH_SIGNING_KEY";
-      if (key || !CONTROL_CHAR_RE.test(value)) category = "missing";
+      if (key || /^ *$/.test(value)) category = "missing";
     }
     issues.push({ field, category });
   }
@@ -40,11 +42,17 @@ async function diagnose(env) {
     }
   }
 
+  if (ready) {
+    await check("OAUTH_LOGO_URI", (value) => normalizeLogoUri(value));
+    return issues;
+  }
+
   // Isolate these inputs: resolveMainHost can also read the registry, and
   // getWorkspaces normally resolves the home directory first.
   await check("WORKBENCH_HOME", (value) => resolveHomeDir({ WORKBENCH_HOME: value }));
   await check("WORKSPACES_JSON", (value) => getWorkspaces({ WORKSPACES_JSON: value }));
   await check("MAIN_HOST", (value) => resolveMainHost({ MAIN_HOST: value }));
+  await check("OAUTH_LOGO_URI", (value) => normalizeLogoUri(value));
   await check("WORKSPACE_DIR", normalizeAbsolutePosixPath);
   await check("GITHUB_APP_ID", normalizeGitHubAppId);
   await check("GITHUB_INSTALLATION_ID", normalizeGitHubInstallationId);

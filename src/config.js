@@ -64,6 +64,10 @@ async function validateOAuthSigningKey(raw) {
 // Validate all required runtime settings locally without network I/O.
 // The returned `reasons` array is strictly internal (for tests/debugging) and
 // must never be exposed in public HTTP responses.
+// Note: optional OAUTH_LOGO_URI is intentionally excluded from the availability
+// gate so a malformed logo override only omits logo_uri from discovery metadata
+// (and is still diagnosed offline by scripts/check-readiness.mjs) without
+// taking down /readyz, OAuth token refresh, or MCP traffic.
 export async function validateRuntimeConfig(env) {
   const reasons = [];
 
