@@ -8,7 +8,7 @@ import {
   normalizeGitHubInstallationId,
 } from "../src/github.js";
 import { DEFAULT_INSTABOX_API_BASE, normalizeMachineId } from "../src/instabox.js";
-import { importOAuthSigningKey, validatePasswordHash } from "../src/oauth.js";
+import { importOAuthSigningKey, normalizeLogoUri, validatePasswordHash } from "../src/oauth.js";
 import { CONTROL_CHAR_RE, normalizeAbsolutePosixPath, normalizeHeaderSecret, normalizeHttpBaseUrl } from "../src/util.js";
 import { getWorkspaces, resolveHomeDir, resolveMainHost } from "../src/workspaces.js";
 
@@ -45,6 +45,7 @@ async function diagnose(env) {
   await check("WORKBENCH_HOME", (value) => resolveHomeDir({ WORKBENCH_HOME: value }));
   await check("WORKSPACES_JSON", (value) => getWorkspaces({ WORKSPACES_JSON: value }));
   await check("MAIN_HOST", (value) => resolveMainHost({ MAIN_HOST: value }));
+  await check("OAUTH_LOGO_URI", (value) => normalizeLogoUri(value));
   await check("WORKSPACE_DIR", normalizeAbsolutePosixPath);
   await check("GITHUB_APP_ID", normalizeGitHubAppId);
   await check("GITHUB_INSTALLATION_ID", normalizeGitHubInstallationId);

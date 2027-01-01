@@ -193,17 +193,52 @@ function oauthError(error, description, status = 400) {
   return jsonResponse({ error, error_description: description }, status);
 }
 
-// logo_uri must be an https URL (a data: URI makes Gemini reject the
-// server outright, verified 2026-12-21) and Gemini's page CSP blocks our
-// own host, so it rides Google's favicon proxy, which redirects to
-// gstatic (allowlisted). The favicon Google caches for the host is the
-// /icon.png this Worker serves at its root; cache fill can lag days.
-function logoUri(origin) {
+// Strict validator for the optional OAUTH_LOGO_URI override.
+// Returns null when unset/blank, or a normalized https:// URL string.
+export function normalizeLogoUri(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    throw new Error("invalid OAUTH_LOGO_URI: expected an https URL string");
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw new Error("invalid OAUTH_LOGO_URI: contains control characters");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("invalid OAUTH_LOGO_URI: expected a valid https URL");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error("invalid OAUTH_LOGO_URI: must use https:// (non-HTTPS and data: URIs are not allowed)");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("invalid OAUTH_LOGO_URI: must not contain embedded credentials");
+  }
+  if (!parsed.hostname) {
+    throw new Error("invalid OAUTH_LOGO_URI: missing hostname");
+  }
+  return parsed.toString();
+}
+
+// logo_uri must be an https URL (Gemini rejects data: URIs in OAuth metadata)
+// and Gemini web's img-src CSP blocks third-party Worker hosts (blocked:csp),
+// allowing only Google-owned image origins (*.google.com, *.gstatic.com,
+// *.googleusercontent.com, *.googleapis.com, etc.) plus data:/blob:.
+// When OAUTH_LOGO_URI is configured (e.g. a copy of /icon.png hosted on
+// storage.googleapis.com or lh3.googleusercontent.com), advertise it directly.
+// Otherwise fall back to Google's s2/favicons proxy (passes CSP via gstatic,
+// but returns HTTP 404 + a generic globe icon until Google indexes the host).
+function logoUri(origin, env) {
+  const configured = normalizeLogoUri(env?.OAUTH_LOGO_URI);
+  if (configured) return configured;
   const host = new URL(origin).hostname;
   return `https://www.google.com/s2/favicons?domain=${host}&sz=128`;
 }
 
-export function authorizationServerMetadata(origin) {
+export function authorizationServerMetadata(origin, env) {
   return {
     issuer: origin,
     authorization_endpoint: `${origin}/oauth/authorize`,
@@ -214,14 +249,14 @@ export function authorizationServerMetadata(origin) {
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
     scopes_supported: [SCOPE],
-    logo_uri: logoUri(origin),
+    logo_uri: logoUri(origin, env),
   };
 }
 
 // Protected-resource metadata for one pinned workspace. `route` comes
 // from resolveWorkspaceRoute(): resourceUrl is .../mcp/<ws> in path mode
 // and .../mcp on the workspace subdomain in host mode.
-export function protectedResourceMetadata(origin, route) {
+export function protectedResourceMetadata(origin, route, env) {
   const ws = route?.workspace;
   return {
     resource: route ? route.resourceUrl : `${origin}/mcp`,
@@ -229,7 +264,7 @@ export function protectedResourceMetadata(origin, route) {
     scopes_supported: [SCOPE],
     bearer_methods_supported: ["header"],
     resource_name: ws ? `${SERVICE_NAME} · ${ws.id}` : SERVICE_NAME,
-    logo_uri: logoUri(origin),
+    logo_uri: logoUri(origin, env),
   };
 }
 

@@ -13,7 +13,7 @@ import {
   normalizeGitHubAppId,
   normalizeGitHubInstallationId,
 } from "./github.js";
-import { importOAuthSigningKey, validatePasswordHash } from "./oauth.js";
+import { importOAuthSigningKey, normalizeLogoUri, validatePasswordHash } from "./oauth.js";
 import { normalizeAbsolutePosixPath } from "./util.js";
 import { getWorkspaces, resolveMainHost } from "./workspaces.js";
 
@@ -77,6 +77,12 @@ export async function validateRuntimeConfig(env) {
     resolveMainHost(env);
   } catch (err) {
     reasons.push(err?.message || "invalid MAIN_HOST");
+  }
+
+  try {
+    normalizeLogoUri(env?.OAUTH_LOGO_URI);
+  } catch (err) {
+    reasons.push(err?.message || "invalid OAUTH_LOGO_URI");
   }
 
   const wsDirErr = validateWorkspaceDir(env?.WORKSPACE_DIR);

@@ -15,7 +15,7 @@ const workersDev =
     : process.env.WORKBENCH_WORKERS_DEV.toLowerCase() !== "false";
 
 // Local `cf dev` (Vite + Miniflare) only loads `.dev.vars` values for declared
-// bindings. Declare the 17 `.dev.vars.example` template names ONLY in
+// bindings. Declare the 18 `.dev.vars.example` template names ONLY in
 // development mode (never for production or preview builds) so `npm run dev`
 // works out of the box with either backend while `cf build` / `cf deploy` emits
 // zero `secrets.required` entries and fresh Deploy to Cloudflare wizard
@@ -34,6 +34,7 @@ const devLocalBindings = {
   RUNNER_TOKEN: bindings.secret(),
   WORKSPACES_JSON: bindings.secret(),
   MAIN_HOST: bindings.secret(),
+  OAUTH_LOGO_URI: bindings.secret(),
   WORKBENCH_HOME: bindings.secret(),
   GITHUB_INSTALLATION_ID: bindings.secret(),
   CF_API_TOKEN: bindings.secret(),

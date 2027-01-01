@@ -33,7 +33,7 @@ import {
 } from "./workspaces.js";
 
 const SERVER_INFO = { name: SERVICE_NAME, version: SERVICE_VERSION };
-const SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -134,12 +134,20 @@ async function handleMcp(request, env, deps, route) {
   }
 }
 
-function iconResponse() {
+function iconResponse(request) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
   const bin = atob(ICON_PNG_BASE64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new Response(bytes, {
-    headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=86400" },
+  return new Response(request.method === "HEAD" ? null : bytes, {
+    headers: {
+      "Content-Type": "image/png",
+      "Content-Length": String(bytes.byteLength),
+      "Cache-Control": "public, max-age=86400",
+      "X-Content-Type-Options": "nosniff",
+    },
   });
 }
 
@@ -173,22 +181,27 @@ export async function handleRequest(request, env = {}, deps = {}) {
       case "/icon.png":
       case "/favicon.png":
       case "/favicon.ico":
-        return iconResponse();
-      case "/":
-        // Minimal homepage so Google's favicon crawler can discover the
-        // icon (s2/favicons logo_uri depends on its cache filling). Served
-        // on every host so each workspace subdomain warms its own cache.
-        return new Response(
+        return iconResponse(request);
+      case "/": {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+        }
+        // Minimal homepage so favicon crawlers can discover /icon.png when the
+        // default s2/favicons logo_uri fallback is used. Served on every host
+        // so each workspace subdomain exposes the same icon metadata.
+        const html =
           '<!doctype html><html><head><title>workbench-mcp</title>' +
           '<link rel="icon" type="image/png" sizes="256x256" href="/icon.png">' +
           '<link rel="shortcut icon" href="/favicon.ico"></head>' +
-          '<body>workbench-mcp</body></html>',
-          { headers: { "Content-Type": "text/html; charset=utf-8" } },
-        );
+          '<body>workbench-mcp</body></html>';
+        return new Response(request.method === "HEAD" ? null : html, {
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
       case "/healthz":
         return json({ ok: true });
       case "/.well-known/oauth-authorization-server":
-        return json(authorizationServerMetadata(origin));
+        return json(authorizationServerMetadata(origin, env));
       case "/oauth/register":
         if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
         if (!(await isRuntimeReady(env))) return serviceUnavailableResponse();
@@ -216,7 +229,7 @@ export async function handleRequest(request, env = {}, deps = {}) {
       const ws = getWorkspace(metaMatch[1], env);
       if (!ws) return json({ error: "not_found" }, 404);
       const route = resolveWorkspaceRoute(new URL(`/mcp/${ws.id}`, origin), env);
-      return json(protectedResourceMetadata(origin, route));
+      return json(protectedResourceMetadata(origin, route, env));
     }
     // Protected-resource metadata, host form (workspace subdomain).
     if (
@@ -225,7 +238,7 @@ export async function handleRequest(request, env = {}, deps = {}) {
     ) {
       const route = resolveWorkspaceRoute(new URL("/mcp", origin), env);
       if (!route) return json({ error: "not_found" }, 404);
-      return json(protectedResourceMetadata(origin, route));
+      return json(protectedResourceMetadata(origin, route, env));
     }
 
     // MCP endpoints: /mcp/<workspace> (path) or /mcp on a workspace

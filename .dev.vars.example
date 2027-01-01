@@ -48,6 +48,12 @@ INSTABOX_MACHINE_ID=replace-with-your-instabox-machine-id
 # Explicit main hostname (derived from request Host when unset; not needed on workers.dev)
 # MAIN_HOST=workbench.example.com
 
+# Optional HTTPS logo_uri override for OAuth metadata. For Gemini web, use an
+# HTTPS URL on a Google-allowlisted img-src host (e.g. a copy of /icon.png on
+# storage.googleapis.com or lh3.googleusercontent.com) to avoid s2/favicons 404
+# globe fallbacks on unindexed domains. Defaults to Google's s2/favicons proxy.
+# OAUTH_LOGO_URI=https://storage.googleapis.com/example-bucket/workbench-icon.png
+
 # Base home directory on the execution host (defaults to /data/home).
 # In local mode, point this to a dedicated non-root directory matching RUNNER_ROOT.
 # WORKBENCH_HOME=/home/runner/workbench
