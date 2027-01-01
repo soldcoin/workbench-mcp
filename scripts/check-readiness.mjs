@@ -13,10 +13,11 @@ import { CONTROL_CHAR_RE, normalizeAbsolutePosixPath, normalizeHeaderSecret, nor
 import { getWorkspaces, resolveHomeDir, resolveMainHost } from "../src/workspaces.js";
 
 async function diagnose(env) {
-  // Only the real gate can declare success. On failure, run its individual
-  // validators with fixed labels to locate errors without parsing messages.
+  // Only the real gate can declare readiness success, while optional
+  // non-blocking metadata overrides (such as OAUTH_LOGO_URI) are still
+  // diagnosed explicitly so operators get offline feedback without breaking
+  // live OAuth or MCP availability.
   const { ready, backend } = await validateRuntimeConfig(env);
-  if (ready) return [];
 
   const issues = [];
   function report(field, category = "invalid") {
@@ -38,6 +39,11 @@ async function diagnose(env) {
     } catch {
       report(field, category);
     }
+  }
+
+  if (ready) {
+    await check("OAUTH_LOGO_URI", (value) => normalizeLogoUri(value));
+    return issues;
   }
 
   // Isolate these inputs: resolveMainHost can also read the registry, and

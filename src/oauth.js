@@ -38,6 +38,10 @@ export const PASSWORD_HASH_MIN_SALT_BYTES = 16;
 export const PASSWORD_HASH_BYTES = 32;
 
 const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const LOGO_HOST_RE =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+const LOGO_IPV6_AUTHORITY_RE = /^\[[0-9a-fA-F:.]+\](?::[1-9]\d{0,4})?$/;
+const LOGO_PORT_RE = /^[1-9]\d{0,4}$/;
 
 function decodeStrictBase64(value) {
   if (typeof value !== "string" || value.length === 0 || value.length % 4 !== 0) {
@@ -194,51 +198,119 @@ function oauthError(error, description, status = 400) {
 }
 
 // Strict validator for the optional OAUTH_LOGO_URI override.
+// Under this Worker's policy, OAUTH_LOGO_URI must be a stable, public,
+// credential-free https:// URL (the entire URL is published verbatim in
+// unauthenticated OAuth discovery metadata). Validates raw syntax before URL
+// parsing so WHATWG URL normalization cannot silently repair missing slashes,
+// empty authorities, bare "@" userinfo, backslashes, or non-canonical hosts.
 // Returns null when unset/blank, or a normalized https:// URL string.
 export function normalizeLogoUri(raw) {
   if (raw === undefined || raw === null) return null;
   if (typeof raw !== "string") {
-    throw new Error("invalid OAUTH_LOGO_URI: expected an https URL string");
+    throw new Error("invalid OAUTH_LOGO_URI: expected an https:// URL string");
   }
   if (CONTROL_CHAR_RE.test(raw)) {
     throw new Error("invalid OAUTH_LOGO_URI: contains control characters");
   }
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  if (!/^https:\/\//i.test(trimmed)) {
+    throw new Error("invalid OAUTH_LOGO_URI: must start with https://");
+  }
+  if (/[\s\\]/.test(trimmed)) {
+    throw new Error("invalid OAUTH_LOGO_URI: must not contain whitespace or backslashes");
+  }
+  if (trimmed.includes("#")) {
+    throw new Error("invalid OAUTH_LOGO_URI: must not include a URL fragment");
+  }
+
+  const afterScheme = trimmed.slice("https://".length);
+  const delimIdx = afterScheme.search(/[/?#]/);
+  const rawAuthority = delimIdx === -1 ? afterScheme : afterScheme.slice(0, delimIdx);
+  if (!rawAuthority) {
+    throw new Error("invalid OAUTH_LOGO_URI: missing authority host");
+  }
+  if (rawAuthority.includes("@")) {
+    throw new Error("invalid OAUTH_LOGO_URI: must not contain userinfo or embedded credentials");
+  }
+
+  const isIpv6 = rawAuthority.startsWith("[");
+  let rawHost = null;
+  if (isIpv6) {
+    if (!LOGO_IPV6_AUTHORITY_RE.test(rawAuthority)) {
+      throw new Error("invalid OAUTH_LOGO_URI: malformed IPv6 authority");
+    }
+  } else {
+    if (rawAuthority.includes("[") || rawAuthority.includes("]")) {
+      throw new Error("invalid OAUTH_LOGO_URI: malformed authority host");
+    }
+    const colonIdx = rawAuthority.indexOf(":");
+    if (colonIdx !== -1) {
+      if (rawAuthority.indexOf(":", colonIdx + 1) !== -1) {
+        throw new Error("invalid OAUTH_LOGO_URI: malformed authority port");
+      }
+      rawHost = rawAuthority.slice(0, colonIdx);
+      const rawPort = rawAuthority.slice(colonIdx + 1);
+      if (!LOGO_PORT_RE.test(rawPort)) {
+        throw new Error("invalid OAUTH_LOGO_URI: malformed authority port");
+      }
+    } else {
+      rawHost = rawAuthority;
+    }
+    if (!LOGO_HOST_RE.test(rawHost)) {
+      throw new Error("invalid OAUTH_LOGO_URI: malformed authority host");
+    }
+  }
+
   let parsed;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error("invalid OAUTH_LOGO_URI: expected a valid https URL");
+    throw new Error("invalid OAUTH_LOGO_URI: expected a valid https:// URL");
   }
   if (parsed.protocol !== "https:") {
-    throw new Error("invalid OAUTH_LOGO_URI: must use https:// (non-HTTPS and data: URIs are not allowed)");
+    throw new Error("invalid OAUTH_LOGO_URI: must use https://");
   }
   if (parsed.username || parsed.password) {
-    throw new Error("invalid OAUTH_LOGO_URI: must not contain embedded credentials");
+    throw new Error("invalid OAUTH_LOGO_URI: must not contain userinfo or embedded credentials");
+  }
+  if (parsed.hash) {
+    throw new Error("invalid OAUTH_LOGO_URI: must not include a URL fragment");
   }
   if (!parsed.hostname) {
-    throw new Error("invalid OAUTH_LOGO_URI: missing hostname");
+    throw new Error("invalid OAUTH_LOGO_URI: missing authority host");
   }
+  if (isIpv6) {
+    if (!parsed.hostname.startsWith("[") || !parsed.hostname.endsWith("]")) {
+      throw new Error("invalid OAUTH_LOGO_URI: malformed IPv6 authority");
+    }
+  } else if (parsed.hostname !== rawHost.toLowerCase()) {
+    throw new Error("invalid OAUTH_LOGO_URI: authority host must be canonical");
+  }
+
   return parsed.toString();
 }
 
-// logo_uri must be an https URL (Gemini rejects data: URIs in OAuth metadata)
-// and Gemini web's img-src CSP blocks third-party Worker hosts (blocked:csp),
-// allowing only Google-owned image origins (*.google.com, *.gstatic.com,
-// *.googleusercontent.com, *.googleapis.com, etc.) plus data:/blob:.
-// When OAUTH_LOGO_URI is configured (e.g. a copy of /icon.png hosted on
-// storage.googleapis.com or lh3.googleusercontent.com), advertise it directly.
-// Otherwise fall back to Google's s2/favicons proxy (passes CSP via gstatic,
-// but returns HTTP 404 + a generic globe icon until Google indexes the host).
-function logoUri(origin, env) {
-  const configured = normalizeLogoUri(env?.OAUTH_LOGO_URI);
+// Resolve optional logo_uri for OAuth discovery metadata (OpenID Federation
+// §5.2.2). Under this Worker's policy, a valid OAUTH_LOGO_URI override is
+// advertised verbatim; an unset/blank override falls back to Google's
+// s2/favicons proxy; and a malformed override omits logo_uri rather than
+// failing discovery or disrupting OAuth/MCP traffic (caught locally by
+// normalizeLogoUri() and scripts/check-readiness.mjs).
+function resolveLogoUri(origin, env) {
+  let configured;
+  try {
+    configured = normalizeLogoUri(env?.OAUTH_LOGO_URI);
+  } catch {
+    return null;
+  }
   if (configured) return configured;
   const host = new URL(origin).hostname;
   return `https://www.google.com/s2/favicons?domain=${host}&sz=128`;
 }
 
 export function authorizationServerMetadata(origin, env) {
+  const logo = resolveLogoUri(origin, env);
   return {
     issuer: origin,
     authorization_endpoint: `${origin}/oauth/authorize`,
@@ -249,7 +321,7 @@ export function authorizationServerMetadata(origin, env) {
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
     scopes_supported: [SCOPE],
-    logo_uri: logoUri(origin, env),
+    ...(logo ? { logo_uri: logo } : {}),
   };
 }
 
@@ -258,13 +330,14 @@ export function authorizationServerMetadata(origin, env) {
 // and .../mcp on the workspace subdomain in host mode.
 export function protectedResourceMetadata(origin, route, env) {
   const ws = route?.workspace;
+  const logo = resolveLogoUri(origin, env);
   return {
     resource: route ? route.resourceUrl : `${origin}/mcp`,
     authorization_servers: [origin],
     scopes_supported: [SCOPE],
     bearer_methods_supported: ["header"],
     resource_name: ws ? `${SERVICE_NAME} · ${ws.id}` : SERVICE_NAME,
-    logo_uri: logoUri(origin, env),
+    ...(logo ? { logo_uri: logo } : {}),
   };
 }
 

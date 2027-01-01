@@ -13,7 +13,7 @@ import {
   normalizeGitHubAppId,
   normalizeGitHubInstallationId,
 } from "./github.js";
-import { importOAuthSigningKey, normalizeLogoUri, validatePasswordHash } from "./oauth.js";
+import { importOAuthSigningKey, validatePasswordHash } from "./oauth.js";
 import { normalizeAbsolutePosixPath } from "./util.js";
 import { getWorkspaces, resolveMainHost } from "./workspaces.js";
 
@@ -64,6 +64,10 @@ async function validateOAuthSigningKey(raw) {
 // Validate all required runtime settings locally without network I/O.
 // The returned `reasons` array is strictly internal (for tests/debugging) and
 // must never be exposed in public HTTP responses.
+// Note: optional OAUTH_LOGO_URI is intentionally excluded from the availability
+// gate so a malformed logo override only omits logo_uri from discovery metadata
+// (and is still diagnosed offline by scripts/check-readiness.mjs) without
+// taking down /readyz, OAuth token refresh, or MCP traffic.
 export async function validateRuntimeConfig(env) {
   const reasons = [];
 
@@ -77,12 +81,6 @@ export async function validateRuntimeConfig(env) {
     resolveMainHost(env);
   } catch (err) {
     reasons.push(err?.message || "invalid MAIN_HOST");
-  }
-
-  try {
-    normalizeLogoUri(env?.OAUTH_LOGO_URI);
-  } catch (err) {
-    reasons.push(err?.message || "invalid OAUTH_LOGO_URI");
   }
 
   const wsDirErr = validateWorkspaceDir(env?.WORKSPACE_DIR);

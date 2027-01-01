@@ -69,12 +69,13 @@ function parseAndValidatePng(buf) {
   return { width, height, bitDepth, colorType, chunks, byteLength: buf.length };
 }
 
-async function tokenFor(env, workspace, resource) {
+async function tokenFor(env, typ, workspace, resource) {
   return signBlob(env, {
-    typ: "access",
+    typ,
     scope: "mcp",
     workspace,
     resource,
+    jti: `pre-upgrade-${typ}`,
     exp: Math.floor(Date.now() / 1000) + 3600,
   });
 }
@@ -151,11 +152,84 @@ test("icon endpoints and homepage serve valid headers, HEAD responses, and 405 o
   }
 });
 
+test("normalizeLogoUri validates raw HTTPS syntax, rejects malformed authorities and ambiguous delimiters, and preserves path @ and IPv6", () => {
+  for (const unset of [undefined, null, "", "   "]) {
+    assert.equal(normalizeLogoUri(unset), null, String(unset));
+  }
+
+  const validCases = [
+    [
+      "https://storage.googleapis.com/example-bucket/workbench-icon.png",
+      "https://storage.googleapis.com/example-bucket/workbench-icon.png",
+    ],
+    [
+      "  HTTPS://STORAGE.GOOGLEAPIS.COM/example-bucket/@team/icon@2x.png?v=1  ",
+      "https://storage.googleapis.com/example-bucket/@team/icon@2x.png?v=1",
+    ],
+    [
+      "https://cdn.example.com:8443/@org/workbench@2x.png",
+      "https://cdn.example.com:8443/@org/workbench@2x.png",
+    ],
+    [
+      "https://[2001:db8::1]/icon.png",
+      "https://[2001:db8::1]/icon.png",
+    ],
+    [
+      "https://[2001:db8::1]:8443/@team/icon@2x.png",
+      "https://[2001:db8::1]:8443/@team/icon@2x.png",
+    ],
+  ];
+  for (const [input, expected] of validCases) {
+    assert.equal(normalizeLogoUri(input), expected, input);
+  }
+
+  const invalidCases = [
+    123,
+    {},
+    "not-a-url",
+    "http://storage.googleapis.com/example-bucket/icon.png",
+    "data:image/png;base64,AAAA",
+    "javascript:alert(1)",
+    "https:storage.googleapis.com/example-bucket/icon.png",
+    "https:/storage.googleapis.com/example-bucket/icon.png",
+    "https:///storage.googleapis.com/example-bucket/icon.png",
+    "https:////storage.googleapis.com/example-bucket/icon.png",
+    "https://?query=only",
+    "https://#frag",
+    "https:\\\\storage.googleapis.com/example-bucket/icon.png",
+    "https://storage.googleapis.com\\evil.example/icon.png",
+    "https://storage.googleapis.com/example\\icon.png",
+    "https://@storage.googleapis.com/example-bucket/icon.png",
+    "https://user@storage.googleapis.com/example-bucket/icon.png",
+    "https://user:pass@storage.googleapis.com/example-bucket/icon.png",
+    "https://storage.googleapis.com:/example-bucket/icon.png",
+    "https://storage.googleapis.com:0/example-bucket/icon.png",
+    "https://storage.googleapis.com:0443/example-bucket/icon.png",
+    "https://storage.googleapis.com:99999/example-bucket/icon.png",
+    "https://:443/example-bucket/icon.png",
+    "https://.example.com/icon.png",
+    "https://example..com/icon.png",
+    "https://example.com./icon.png",
+    "https://-example.com/icon.png",
+    "https://2130706433/icon.png",
+    "https://0x7f.0.0.1/icon.png",
+    "https://[2001:db8::1]:/icon.png",
+    "https://[2001:db8::1]extra/icon.png",
+    "https://storage.googleapis.com /icon.png",
+    "https://storage.googleapis.com/my icon.png",
+    "https://storage.googleapis.com/example-bucket/icon.png#frag",
+    "https://storage.googleapis.com/example-bucket/icon.png\n",
+    "\t",
+  ];
+  for (const bad of invalidCases) {
+    assert.throws(() => normalizeLogoUri(bad), /invalid OAUTH_LOGO_URI/, JSON.stringify(bad));
+  }
+});
+
 test("OAUTH_LOGO_URI overrides OAuth metadata logo_uri in both path and host modes while preserving s2/favicons default", async () => {
-  const customLogo = "https://storage.googleapis.com/example-bucket/workbench-icon.png";
+  const customLogo = "https://storage.googleapis.com/example-bucket/@team/workbench-icon@2x.png";
   const customEnv = { ...BASE_ENV, OAUTH_LOGO_URI: `  ${customLogo}  ` };
 
-  // Default behavior when unset or whitespace-only.
   for (const unsetEnv of [BASE_ENV, { ...BASE_ENV, OAUTH_LOGO_URI: "   " }]) {
     const authPath = await (await handleRequest(
       new Request("https://workbench.example.com/.well-known/oauth-authorization-server"),
@@ -170,8 +244,6 @@ test("OAUTH_LOGO_URI overrides OAuth metadata logo_uri in both path and host mod
     assert.equal(resHost.logo_uri, "https://www.google.com/s2/favicons?domain=project-a.example.com&sz=128");
   }
 
-  // Configured override applies across authorization-server and protected-resource
-  // metadata in both path mode and host (subdomain) mode.
   const endpoints = [
     "https://workbench.example.com/.well-known/oauth-authorization-server",
     "https://workbench.example.com/.well-known/oauth-protected-resource/mcp/project-a",
@@ -196,54 +268,131 @@ test("OAUTH_LOGO_URI overrides OAuth metadata logo_uri in both path and host mod
   );
 });
 
-test("invalid OAUTH_LOGO_URI fails closed across validator, readiness, OAuth metadata, and offline CLI without leaking values", async () => {
+test("malformed OAUTH_LOGO_URI omits logo_uri and is flagged offline without breaking readiness, discovery, pre-upgrade sessions, or MCP traffic", async () => {
+  const pathMcpUrl = "https://workbench.example.com/mcp/project-a";
+  const hostMcpUrl = "https://project-a.example.com/mcp";
+
+  // Mint pre-upgrade access and refresh tokens before introducing a bad override.
+  const preAccessPath = await tokenFor(BASE_ENV, "access", "project-a", pathMcpUrl);
+  const preRefreshPath = await tokenFor(BASE_ENV, "refresh", "project-a", pathMcpUrl);
+  const preAccessHost = await tokenFor(BASE_ENV, "access", "project-a", hostMcpUrl);
+
   const canary = "https://user:secret-canary@icon.example.test/private.png";
-  const invalidValues = [
-    123,
-    "not-a-url",
-    "http://storage.googleapis.com/example-bucket/icon.png",
-    "data:image/png;base64,AAAA",
-    "javascript:alert(1)",
-    canary,
-    "https://storage.googleapis.com/example-bucket/icon.png\n",
-    "\t",
+  const badCases = [
+    [canary, "invalid"],
+    ["https:///storage.googleapis.com/icon.png", "invalid"],
+    ["https://@storage.googleapis.com/icon.png", "invalid"],
+    ["https://storage.googleapis.com\\evil.example/icon.png", "invalid"],
+    ["http://storage.googleapis.com/icon.png", "invalid"],
+    ["\t", "invalid"],
+    [123, "invalid_type"],
   ];
 
-  for (const bad of invalidValues) {
-    assert.throws(() => normalizeLogoUri(bad), /invalid OAUTH_LOGO_URI/, String(bad));
+  for (const [bad, expectedCategory] of badCases) {
+    assert.throws(() => normalizeLogoUri(bad), /invalid OAUTH_LOGO_URI/, JSON.stringify(bad));
 
     const badEnv = { ...BASE_ENV, OAUTH_LOGO_URI: bad };
+
+    // Runtime readiness remains available (does not take down existing traffic).
     const status = await validateRuntimeConfig(badEnv);
-    assert.equal(status.ready, false, `validateRuntimeConfig should reject ${String(bad)}`);
-
+    assert.equal(status.ready, true, `validateRuntimeConfig should stay ready for ${JSON.stringify(bad)}`);
     const readyRes = await handleRequest(new Request("https://workbench.example.com/readyz"), badEnv);
-    assert.equal(readyRes.status, 503);
-    const readyText = await readyRes.text();
-    assert.equal(readyText, '{"ready":false}');
-    assert.ok(!readyText.includes("secret-canary"));
+    assert.equal(readyRes.status, 200);
+    assert.equal(await readyRes.text(), '{"ready":true}');
 
-    const metaRes = await handleRequest(
-      new Request("https://workbench.example.com/.well-known/oauth-authorization-server"),
-      badEnv,
-    );
-    assert.equal(metaRes.status, 500);
-    const metaText = await metaRes.text();
-    assert.equal(metaText, '{"error":"server_error"}');
-    assert.ok(!metaText.includes("secret-canary"));
+    // Discovery documents stay 200 and omit logo_uri without leaking canary values.
+    const discoveryUrls = [
+      "https://workbench.example.com/.well-known/oauth-authorization-server",
+      "https://workbench.example.com/.well-known/oauth-protected-resource/mcp/project-a",
+      "https://project-a.example.com/.well-known/oauth-authorization-server",
+      "https://project-a.example.com/.well-known/oauth-protected-resource/mcp",
+    ];
+    for (const url of discoveryUrls) {
+      const res = await handleRequest(new Request(url), badEnv);
+      assert.equal(res.status, 200, `${url} with bad OAUTH_LOGO_URI`);
+      const text = await res.text();
+      assert.ok(!text.includes("secret-canary"), `${url} must not leak bad OAUTH_LOGO_URI`);
+      const parsed = JSON.parse(text);
+      assert.equal(Object.hasOwn(parsed, "logo_uri"), false, `${url} must omit logo_uri on invalid override`);
+    }
+
+    // Offline readiness CLI still flags OAUTH_LOGO_URI specifically without leaking values.
+    const cli = spawnSync(process.execPath, [CHECK_READINESS_SCRIPT], {
+      input: JSON.stringify(badEnv),
+      encoding: "utf8",
+    });
+    assert.equal(cli.status, 1, `check-readiness should flag ${JSON.stringify(bad)}`);
+    assert.ok(!cli.stdout.includes("secret-canary"));
+    assert.ok(!cli.stderr.includes("secret-canary"));
+    assert.deepEqual(JSON.parse(cli.stdout), [{ field: "OAUTH_LOGO_URI", category: expectedCategory }]);
   }
 
-  // Offline readiness CLI reports OAUTH_LOGO_URI without echoing the secret canary.
-  const cli = spawnSync(process.execPath, [CHECK_READINESS_SCRIPT], {
-    input: JSON.stringify({ ...BASE_ENV, OAUTH_LOGO_URI: canary }),
+  // Existing pre-upgrade refresh and access tokens continue working in path and host modes.
+  const canaryEnv = { ...BASE_ENV, OAUTH_LOGO_URI: canary };
+  const refreshForm = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: preRefreshPath,
+  });
+  const refreshRes = await handleRequest(new Request("https://workbench.example.com/oauth/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: refreshForm,
+  }), canaryEnv);
+  assert.equal(refreshRes.status, 200);
+  const refreshed = await refreshRes.json();
+  assert.ok(typeof refreshed.access_token === "string" && refreshed.access_token.length > 0);
+  assert.ok(typeof refreshed.refresh_token === "string" && refreshed.refresh_token.length > 0);
+
+  for (const [label, url, token] of [
+    ["path pre-upgrade", pathMcpUrl, preAccessPath],
+    ["path refreshed", pathMcpUrl, refreshed.access_token],
+    ["host pre-upgrade", hostMcpUrl, preAccessHost],
+  ]) {
+    const initRes = await mcpPost(url, canaryEnv, token, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18" },
+    });
+    assert.equal(initRes.status, 200, `${label} initialize`);
+    const init = await initRes.json();
+    assert.equal(init.result.protocolVersion, "2025-06-18");
+    assert.deepEqual(init.result.serverInfo.icons, [
+      { src: ICON_DATA_URI, mimeType: "image/png", sizes: ["64x64"] },
+    ]);
+
+    const listRes = await mcpPost(url, canaryEnv, token, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/list",
+    });
+    assert.equal(listRes.status, 200, `${label} tools/list`);
+    assert.ok((await listRes.json()).result.tools.length > 0);
+
+    const pingRes = await mcpPost(url, canaryEnv, token, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "ping",
+    });
+    assert.equal(pingRes.status, 200, `${label} ping`);
+    assert.deepEqual((await pingRes.json()).result, {});
+  }
+
+  // Existing auth/backend failures are still enforced even with a bad OAUTH_LOGO_URI.
+  const brokenBackendEnv = { ...canaryEnv, INSTABOX_API_KEY: "" };
+  assert.equal((await validateRuntimeConfig(brokenBackendEnv)).ready, false);
+  const brokenCli = spawnSync(process.execPath, [CHECK_READINESS_SCRIPT], {
+    input: JSON.stringify(brokenBackendEnv),
     encoding: "utf8",
   });
-  assert.equal(cli.status, 1);
-  assert.ok(!cli.stdout.includes("secret-canary"));
-  assert.ok(!cli.stderr.includes("secret-canary"));
-  assert.deepEqual(JSON.parse(cli.stdout), [{ field: "OAUTH_LOGO_URI", category: "invalid" }]);
+  assert.equal(brokenCli.status, 1);
+  assert.deepEqual(JSON.parse(brokenCli.stdout), [
+    { field: "OAUTH_LOGO_URI", category: "invalid" },
+    { field: "INSTABOX_API_KEY", category: "missing" },
+  ]);
 });
 
-test("MCP initialize negotiates 2025-11-25 and preserves 2025-03-26 with matching 64x64 data-URI icons in path and host modes", async () => {
+test("MCP initialize preserves existing supported protocol versions and returns matching 64x64 data-URI icons in path and host modes", async () => {
   const customEnv = {
     ...BASE_ENV,
     OAUTH_LOGO_URI: "https://storage.googleapis.com/example-bucket/workbench-icon.png",
@@ -254,18 +403,23 @@ test("MCP initialize negotiates 2025-11-25 and preserves 2025-03-26 with matchin
   ];
 
   for (const { label, url } of targets) {
-    const token = await tokenFor(customEnv, "project-a", url);
+    const token = await tokenFor(customEnv, "access", "project-a", url);
 
-    for (const protocolVersion of ["2025-11-25", "2025-03-26"]) {
+    for (const [requested, expected] of [
+      ["2025-06-18", "2025-06-18"],
+      ["2025-03-26", "2025-03-26"],
+      ["2024-11-05", "2024-11-05"],
+      ["2099-01-01", "2025-06-18"],
+    ]) {
       const initRes = await mcpPost(url, customEnv, token, {
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
-        params: { protocolVersion },
+        params: { protocolVersion: requested },
       });
-      assert.equal(initRes.status, 200, `${label} initialize ${protocolVersion}`);
+      assert.equal(initRes.status, 200, `${label} initialize ${requested}`);
       const init = await initRes.json();
-      assert.equal(init.result.protocolVersion, protocolVersion);
+      assert.equal(init.result.protocolVersion, expected);
       assert.deepEqual(init.result.serverInfo.icons, [
         { src: ICON_DATA_URI, mimeType: "image/png", sizes: ["64x64"] },
       ]);
@@ -284,13 +438,5 @@ test("MCP initialize negotiates 2025-11-25 and preserves 2025-03-26 with matchin
         { src: ICON_DATA_URI, mimeType: "image/png", sizes: ["64x64"] },
       ], `${label} tool ${tool.name} icon`);
     }
-
-    const pingRes = await mcpPost(url, customEnv, token, {
-      jsonrpc: "2.0",
-      id: 3,
-      method: "ping",
-    });
-    assert.equal(pingRes.status, 200, `${label} ping`);
-    assert.deepEqual((await pingRes.json()).result, {});
   }
 });

@@ -33,7 +33,7 @@ import {
 } from "./workspaces.js";
 
 const SERVER_INFO = { name: SERVICE_NAME, version: SERVICE_VERSION };
-const SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
